@@ -376,7 +376,7 @@ fn apps_folder_audit_and_unified_wall_discovery_on_windows() {
             "商店/系统打包应用 {:?} 应出现在搜索结果",
             store_sample.name
         );
-        let icon_key = crate::dispatch::icon_of(&store_sample).expect("icon key");
+        let icon_key = crate::dispatch::icon_of(store_sample).expect("icon key");
         let loaded = crate::dispatch::IconLoader::load(&mut crate::dispatch::ShellIcons, &icon_key);
         eprintln!(
             "  store icon probe: key={} loaded={}",

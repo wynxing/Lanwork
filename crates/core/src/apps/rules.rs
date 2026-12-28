@@ -210,7 +210,11 @@ pub(crate) fn store_alternate_names(display_name: &str, aumid: &str) -> Vec<Stri
         && is_useful_store_token(leaf)
     {
         push_alternate(&mut out, display_name, leaf);
-        if leaf.len() > "windows".len() && leaf[..7].eq_ignore_ascii_case("windows") {
+        if leaf
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("windows"))
+            && leaf.len() > 7
+        {
             let suffix = &leaf[7..];
             if suffix.len() >= 3
                 && suffix.as_bytes()[0].is_ascii_alphabetic()
