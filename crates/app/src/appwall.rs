@@ -154,8 +154,7 @@ pub(crate) fn install(ui: AppWall, dispatch: Arc<Dispatch>, store: lanwork_core:
             hwnd_ready: false,
             launching: false,
             refreshing: false,
-            menu_index: None,
-            app_plan: None,
+            menu_target: None,
             removal: None,
             removal_lines,
             notice: None,
@@ -279,8 +278,7 @@ struct Wall {
     hwnd_ready: bool,
     launching: bool,
     refreshing: bool,
-    menu_index: Option<usize>,
-    app_plan: Option<RemovalPlan>,
+    menu_target: Option<(AppEntry, RemovalPlan)>,
     removal: Option<RemovalDialog>,
     removal_lines: Rc<VecModel<RemovalLine>>,
     notice: Option<String>,
@@ -455,7 +453,12 @@ impl Wall {
     }
 
     fn publish(&mut self, entries: Vec<lanwork_core::apps::WallEntry>) {
-        self.entries = entries;
+        crate::app_refresh::replace_wall_entries(
+            &self.ui,
+            &mut self.menu_target,
+            &mut self.entries,
+            entries,
+        );
         let live: HashSet<IconKey> = self
             .entries
             .iter()
@@ -581,13 +584,10 @@ impl Wall {
             }
         }
         let feedback = format_refresh_feedback(&result);
-        crate::searchbar::requery();
-        crate::panel::refresh_hidden_apps();
+        // 列表只由索引发布回调更新，避免完成通知再关闭刚打开的新菜单。
         if !self.open {
             return;
         }
-        let text = self.ui.get_text().to_string();
-        self.publish(self.dispatch.wall_apps(&text));
         self.show_notice(feedback.status, feedback.is_error);
     }
 
@@ -709,7 +709,7 @@ impl Wall {
             self.store.log_warn(&format!("读取卸载登记失败：{message}"));
         }
         let menu = app_menu_with(&self.entries[index].entry, &plan);
-        self.app_plan = Some(plan);
+        self.menu_target = Some((self.entries[index].entry.clone(), plan));
         let items: Vec<BarMenuItem> = menu
             .into_iter()
             .map(|item| BarMenuItem {
@@ -718,7 +718,6 @@ impl Wall {
                 enabled: item.enabled,
             })
             .collect();
-        self.menu_index = Some(index);
         self.ui.set_menu_items(ModelRc::new(VecModel::from(items)));
         self.ui.set_menu_anchor_x(x);
         self.ui.set_menu_anchor_y(y);
@@ -758,27 +757,22 @@ impl Wall {
         if self.launching {
             return;
         }
-        let Some(index) = self.menu_index else {
+        // 菜单命令和卸载计划取自同一份快照，绝不按旧下标查询新列表。
+        let Some((entry, plan)) = self.menu_target.as_ref() else {
             return;
         };
-        let Some(entry) = self.entries.get(index) else {
-            self.close_menu();
+        let Some(command) = app_menu_command_with(entry, plan, action) else {
             return;
         };
-        let plan = self
-            .app_plan
-            .clone()
-            .unwrap_or_else(|| removal::plan_for(&entry.entry).0);
-        let Some(command) = app_menu_command_with(&entry.entry, &plan, action) else {
+        let Some((entry, plan)) = self.menu_target.take() else {
             return;
         };
-        let entry = entry.entry.clone();
-        self.close_menu();
+        self.ui.set_menu_open(false);
         match command {
             lanwork_core::shell::RowAction::HideApp { key } => self.hide_entry(&key),
             lanwork_core::shell::RowAction::CleanStartMenu { path } => self.begin_clean(path),
             lanwork_core::shell::RowAction::UninstallApp => {
-                if let Some(prepared) = plan.uninstall.clone() {
+                if let Some(prepared) = plan.uninstall {
                     self.begin_uninstall(entry, prepared);
                 }
             }
@@ -787,8 +781,7 @@ impl Wall {
     }
 
     fn close_menu(&mut self) {
-        self.menu_index = None;
-        self.app_plan = None;
+        self.menu_target = None;
         self.ui.set_menu_open(false);
     }
 

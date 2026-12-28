@@ -234,11 +234,10 @@ pub(crate) fn release_removal_lock() {
 
 pub(crate) fn requery() {
     with_bar(|bar| {
-        if !bar.visible {
-            return;
+        let text = bar.ui.get_text();
+        if bar.visible && crate::app_refresh::should_requery(&text, &bar.ui.get_preedit()) {
+            bar.submit(&text);
         }
-        let text = bar.ui.get_text().to_string();
-        bar.submit(&text);
     });
 }
 

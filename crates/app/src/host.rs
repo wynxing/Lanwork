@@ -186,6 +186,7 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
             let _ = slint::invoke_from_event_loop(|| {
                 appwall::reload();
                 searchbar::requery();
+                crate::panel::refresh_hidden_apps();
             });
         });
     }

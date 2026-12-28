@@ -29,6 +29,8 @@ mod triage_layout_tests;
 #[cfg(test)]
 mod wall_entry_tests;
 
+#[cfg(any(windows, test))]
+mod app_refresh;
 mod secret_form;
 
 #[cfg(windows)]

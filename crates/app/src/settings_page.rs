@@ -361,8 +361,7 @@ impl SettingsPage {
         let feedback = format_refresh_feedback(&result);
         *self.apps_refresh_status.borrow_mut() = feedback.status.clone();
         self.apps_refresh_error.set(feedback.is_error);
-        crate::searchbar::requery();
-        crate::appwall::reload();
+        // 索引发布回调统一更新应用墙、搜索条和隐藏名单。
         if feedback.is_error {
             self.fail(ui, &feedback.status);
         } else {

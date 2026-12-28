@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -129,8 +129,11 @@ enum RebuildKind {
     User,
 }
 
+// 同一批请求共享发布结果。后续自动刷新不能覆盖已完成请求的回执。
+type Ticket = Arc<OnceLock<RefreshReport>>;
+
 struct Msg {
-    ticket: u64,
+    ticket: Option<Ticket>,
     kind: RebuildKind,
     shutdown: bool,
 }
@@ -141,9 +144,8 @@ struct Published {
 }
 
 struct Gate {
-    done_ticket: u64,
+    latest: Ticket,
     stopped: bool,
-    report: RefreshReport,
 }
 
 type PublishedCallback = Arc<dyn Fn() + Send + Sync>;
@@ -163,19 +165,18 @@ struct Shared {
 pub struct AppRefreshHandle {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
-    submitted: Arc<AtomicU64>,
 }
 
 impl AppRefreshHandle {
     /// 只重建开始菜单来源，并等到这次重建结束。
     pub fn refresh_start_menu(&self) -> Result<RefreshReport, IndexError> {
-        let ticket = submit_rebuild(&self.tx, &self.submitted, RebuildKind::StartMenu)?;
+        let ticket = submit_rebuild(&self.tx, &self.shared, RebuildKind::StartMenu)?;
         wait_ticket(&self.shared, ticket, Duration::from_secs(30))
     }
 
     /// 重新枚举全部来源并替换缓存。
     pub fn refresh(&self) -> Result<RefreshReport, IndexError> {
-        let ticket = submit_rebuild(&self.tx, &self.submitted, RebuildKind::All)?;
+        let ticket = submit_rebuild(&self.tx, &self.shared, RebuildKind::All)?;
         wait_ticket(&self.shared, ticket, Duration::from_secs(180))
     }
 }
@@ -183,7 +184,6 @@ impl AppRefreshHandle {
 pub struct AppIndex {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
-    submitted: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     cache_status: CacheStatus,
 }
@@ -435,7 +435,6 @@ impl AppIndex {
         AppRefreshHandle {
             shared: Arc::clone(&self.shared),
             tx: self.tx.clone(),
-            submitted: Arc::clone(&self.submitted),
         }
     }
 
@@ -456,45 +455,47 @@ impl AppIndex {
     }
 
     pub fn wait_idle(&self) -> Result<RefreshReport, IndexError> {
-        let ticket = self.submitted.load(Ordering::SeqCst);
-        if ticket == 0 {
-            return Ok(lock_mutex(&self.shared.gate).report.clone());
-        }
+        let ticket = Arc::clone(&lock_mutex(&self.shared.gate).latest);
         self.wait(ticket, Duration::from_secs(180))
     }
 
-    fn submit(&self, kind: RebuildKind) -> Result<u64, IndexError> {
-        submit_rebuild(&self.tx, &self.submitted, kind)
+    fn submit(&self, kind: RebuildKind) -> Result<Ticket, IndexError> {
+        submit_rebuild(&self.tx, &self.shared, kind)
     }
 
-    fn wait(&self, ticket: u64, timeout: Duration) -> Result<RefreshReport, IndexError> {
+    fn wait(&self, ticket: Ticket, timeout: Duration) -> Result<RefreshReport, IndexError> {
         wait_ticket(&self.shared, ticket, timeout)
     }
 }
 
 fn submit_rebuild(
     tx: &Sender<Msg>,
-    submitted: &AtomicU64,
+    shared: &Shared,
     kind: RebuildKind,
-) -> Result<u64, IndexError> {
-    let ticket = submitted.fetch_add(1, Ordering::SeqCst) + 1;
+) -> Result<Ticket, IndexError> {
+    let ticket = Ticket::default();
+    let mut gate = lock_mutex(&shared.gate);
     tx.send(Msg {
-        ticket,
+        ticket: Some(Arc::clone(&ticket)),
         kind,
         shutdown: false,
     })
     .map_err(|_| IndexError::WorkerStopped)?;
+    gate.latest = Arc::clone(&ticket);
     Ok(ticket)
 }
 
 fn wait_ticket(
     shared: &Shared,
-    ticket: u64,
+    ticket: Ticket,
     timeout: Duration,
 ) -> Result<RefreshReport, IndexError> {
     let deadline = Instant::now() + timeout;
     let mut guard = lock_mutex(&shared.gate);
-    while guard.done_ticket < ticket {
+    loop {
+        if let Some(report) = ticket.get() {
+            return Ok(report.clone());
+        }
         if guard.stopped {
             return Err(IndexError::WorkerStopped);
         }
@@ -502,22 +503,18 @@ fn wait_ticket(
         if now >= deadline {
             return Err(IndexError::Timeout);
         }
-        let (next, wait) = shared
+        let (next, _) = shared
             .cv
             .wait_timeout(guard, deadline - now)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard = next;
-        if wait.timed_out() && guard.done_ticket < ticket {
-            return Err(IndexError::Timeout);
-        }
     }
-    Ok(guard.report.clone())
 }
 
 impl Drop for AppIndex {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg {
-            ticket: 0,
+            ticket: None,
             kind: RebuildKind::All,
             shutdown: true,
         });
@@ -547,9 +544,8 @@ pub(crate) fn open_with(options: OpenOptions) -> Result<AppIndex, IndexError> {
         published: RwLock::new(published),
         catalog: RwLock::new(options.user_catalog),
         gate: Mutex::new(Gate {
-            done_ticket: 0,
+            latest: Arc::new(OnceLock::from(report)),
             stopped: false,
-            report,
         }),
         cv: Condvar::new(),
         cache_path: options.cache_path,
@@ -557,15 +553,8 @@ pub(crate) fn open_with(options: OpenOptions) -> Result<AppIndex, IndexError> {
         on_published: Mutex::new(None),
     });
     let (tx, rx) = mpsc::channel();
-    let submitted = Arc::new(AtomicU64::new(0));
     if options.background_rebuild {
-        let ticket = submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        tx.send(Msg {
-            ticket,
-            kind: RebuildKind::All,
-            shutdown: false,
-        })
-        .map_err(|_| IndexError::WorkerStopped)?;
+        submit_rebuild(&tx, &shared, RebuildKind::All)?;
     }
     let enumerator = match options.enumerator {
         Some(enumerator) => enumerator,
@@ -592,7 +581,6 @@ pub(crate) fn open_with(options: OpenOptions) -> Result<AppIndex, IndexError> {
     Ok(AppIndex {
         shared,
         tx,
-        submitted,
         worker: Some(worker),
         cache_status,
     })
@@ -651,7 +639,6 @@ fn worker_main(
         let shutdown = batch.iter().any(|msg| msg.shutdown);
         let rebuilds: Vec<&Msg> = batch.iter().filter(|msg| !msg.shutdown).collect();
         if !rebuilds.is_empty() {
-            let ticket = rebuilds.iter().map(|msg| msg.ticket).max().unwrap_or(0);
             let kind = combine_kind(rebuilds.iter().map(|msg| msg.kind));
             let outcome = rebuild(
                 &mut *enumerator,
@@ -660,7 +647,7 @@ fn worker_main(
                 &shared.cache_path,
                 &shared,
             );
-            publish(&shared, outcome, ticket);
+            publish(&shared, outcome, &rebuilds);
         }
         if shutdown {
             drop(watcher);
@@ -775,7 +762,7 @@ fn rebuild(
     }
 }
 
-fn publish(shared: &Shared, outcome: RebuildOutcome, ticket: u64) {
+fn publish(shared: &Shared, outcome: RebuildOutcome, requests: &[&Msg]) {
     let mut report = outcome.report;
     let published = build_published(outcome.entries);
     report.entry_count = published.entries.len();
@@ -785,12 +772,15 @@ fn publish(shared: &Shared, outcome: RebuildOutcome, ticket: u64) {
     }
     {
         let mut gate = lock_mutex(&shared.gate);
-        if ticket > gate.done_ticket {
-            gate.done_ticket = ticket;
+        shared.revision.fetch_add(1, Ordering::Release);
+        for ticket in requests.iter().filter_map(|msg| msg.ticket.as_ref()) {
+            let _ = ticket.set(report.clone());
         }
-        gate.report = report;
+        // 自动刷新没有请求方。仅在没有更新请求等待时更新 wait_idle 的快照。
+        if gate.latest.get().is_some() && requests.iter().all(|msg| msg.ticket.is_none()) {
+            gate.latest = Arc::new(OnceLock::from(report));
+        }
     }
-    shared.revision.fetch_add(1, Ordering::Release);
     shared.cv.notify_all();
     let callback = lock_mutex(&shared.on_published).clone();
     if let Some(callback) = callback {
@@ -884,7 +874,7 @@ fn spawn_watcher(
             debounce,
             move || {
                 let _ = tx.send(Msg {
-                    ticket: 0,
+                    ticket: None,
                     kind: RebuildKind::System,
                     shutdown: false,
                 });
@@ -1519,6 +1509,22 @@ mod tests {
     }
 
     #[test]
+    fn completed_refresh_keeps_its_own_report_after_the_next_publish() {
+        let (_temp, index) = open_cached(&[]);
+        let ticket = index.submit(RebuildKind::All).unwrap();
+        let first = index.wait_idle().unwrap();
+        let mut catalog = index.user_catalog();
+        catalog
+            .portable
+            .push(entry("Beta", AppSource::Portable, r"C:\Beta.exe"));
+        let next = index.set_user_catalog(catalog).unwrap();
+        assert_eq!(first.entry_count, 0);
+        assert_eq!(next.entry_count, 1);
+        assert_eq!(index.wait(ticket, Duration::ZERO).unwrap(), first);
+        assert_eq!(index.wait_idle().unwrap(), next);
+    }
+
+    #[test]
     fn refresh_handle_runs_without_blocking_queries_and_notifies_on_publish() {
         let temp = TempDir::new();
         let cache_path = temp.path().join("apps.json");
@@ -1555,10 +1561,9 @@ mod tests {
         })
         .unwrap();
 
-        let notified = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&notified);
+        let (notify, notified) = mpsc::channel();
         index.set_on_published(Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = notify.send(());
         }));
         let rev_before = index.revision();
         let handle = index.refresh_handle();
@@ -1573,7 +1578,10 @@ mod tests {
         assert!(report.errors.is_empty());
         assert_eq!(wall_names(&index, ""), vec!["新商店应用".to_owned()]);
         assert!(index.revision() > rev_before);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        // 回执先于回调唤醒等待线程，不能用 join 推断发布回调已经结束。
+        notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(index);
+        assert!(notified.try_recv().is_err());
     }
 
     #[test]

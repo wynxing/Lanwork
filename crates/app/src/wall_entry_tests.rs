@@ -396,3 +396,47 @@ fn wall_entry_shots() {
     assert_eq!(ui.get_shown_wall_name().as_str(), "应用墙");
     paint(&format!("{dir}/focus.ppm"));
 }
+
+#[test]
+fn publishing_wall_snapshot_invalidates_open_menu_before_reusing_its_index() {
+    use lanwork_core::apps::{AppEntry, AppSource, LaunchTarget, RemovalPlan, WallEntry};
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let _ = slint::platform::set_platform(Box::new(Headless(window)));
+    let ui = crate::AppWall::new().unwrap();
+    let app = |name: &str| WallEntry {
+        kind: None,
+        entry: AppEntry {
+            name: name.into(),
+            source: AppSource::StartMenu,
+            target: LaunchTarget::Path {
+                path: format!("{name}.exe").into(),
+                args: String::new(),
+                working_directory: None,
+            },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: vec![],
+        },
+    };
+    for next in [
+        vec![app("Alpha"), app("Beta"), app("Gamma")],
+        vec![app("Beta")],
+        vec![app("Gamma"), app("Beta")],
+    ] {
+        let mut entries = vec![app("Beta"), app("Gamma")];
+        let mut target = Some((
+            entries[1].entry.clone(),
+            RemovalPlan {
+                clean_path: Some("Gamma.lnk".into()),
+                uninstall: None,
+            },
+        ));
+        ui.set_menu_open(true);
+        assert!(ui.get_menu_open());
+        crate::app_refresh::replace_wall_entries(&ui, &mut target, &mut entries, next.clone());
+        assert!(!ui.get_menu_open());
+        assert!(target.is_none());
+        assert_eq!(entries, next);
+    }
+}
