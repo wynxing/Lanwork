@@ -72,6 +72,8 @@ pub enum UsageKey {
     WebSearch,
     /// 「读取超时」那一行。没有打开动作，不计使用次数。
     PathTimeout,
+    /// 「目录不可用」那一行。没有打开动作，不计使用次数。
+    PathUnavailable,
 }
 
 /// 壳层图标的键。`index` 来自快捷方式；取图接口没有这一参数时仍用它区分缓存项。
@@ -124,6 +126,8 @@ pub enum RowDetail {
     },
     /// 本机路径在时限内没有读完。Enter 没有动作。
     PathTimeout,
+    /// 本机路径指向的目录不存在、格式不完整或无法读取。Enter 没有动作。
+    PathUnavailable,
 }
 
 /// 界面可以画的当前结果。序号不是当前序号时，不要再画这份旧结果。
@@ -140,6 +144,8 @@ pub struct QueryView {
     pub path_up: Option<String>,
     /// 结果最前面的本机路径行数。这一组还没读完时为 0。
     pub path_count: usize,
+    /// 本机路径请求尚未返回。为真时界面不提前显示「没有结果」。
+    pub path_pending: bool,
 }
 
 impl QueryView {
@@ -154,6 +160,7 @@ impl QueryView {
             file_unavailable: None,
             path_up: None,
             path_count: 0,
+            path_pending: false,
         }
     }
 }

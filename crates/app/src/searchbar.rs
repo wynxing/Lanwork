@@ -26,10 +26,10 @@ use lanwork_core::shell::{
     AppMenuAction, BAR_WIDTH, Backdrop, EnterChord, EscapeAction, HoverArm, MonitorArea,
     PointerPos, ROW_HEIGHT, ResultMenuAction, RowAction, WorkArea, app_menu_command,
     app_result_menu, caret_at_end, draws_type_glyph, escape_action, group_label, hover_row,
-    location_always_shown, match_span, max_results_height, menu_index, monitor_at, move_selection,
-    path_target, place_bar, pointed_row, result_menu, row_action, row_offsets,
-    selection_after_refresh, shelf_pick_menu, shortcut_rows, shortcut_target, solid_rgb,
-    status_line, text_after_hide, to_physical,
+    is_path_feedback, location_always_shown, match_span, max_results_height, menu_index,
+    monitor_at, move_selection, path_target, place_bar, pointed_row, result_menu, row_action,
+    row_offsets, selection_after_refresh, shelf_pick_menu, shortcut_rows_for, shortcut_target,
+    solid_rgb, status_line, text_after_hide, to_physical,
 };
 use lanwork_core::shelves::IncomingRef;
 use lanwork_core::storage::Store;
@@ -205,7 +205,8 @@ pub(crate) fn install(
         first_sequence: None,
         hover: HoverArm::new(),
         path_up: None,
-        path_count: 0,
+        pending_selection: None,
+        path_pending: false,
         usage_save: slint::Timer::default(),
         app_plan: None,
         removal: None,
@@ -349,8 +350,10 @@ struct Bar {
     hover: HoverArm,
     /// 本机路径时，Ctrl+Backspace 写回这一层。
     path_up: Option<String>,
-    /// 当前结果最前面有多少条本机路径行。用来判断这一组是不是这次新接上的。
-    path_count: usize,
+    /// 同一路径重读时只保留选择键，不保留可执行的旧结果。
+    pending_selection: Option<UsageKey>,
+    /// 本机路径请求尚未返回。为真时不提前显示「没有结果」。
+    path_pending: bool,
     usage_save: slint::Timer,
 }
 
@@ -793,15 +796,18 @@ impl Bar {
         let same_text = self.phase == ViewPhase::Results
             && view.phase == ViewPhase::Results
             && view.text == self.view_text;
-        let previous = self.results.get(self.selected).map(|row| row.usage.clone());
+        let previous = self.results.get(self.selected).map(|row| &row.usage);
         let menu_usage = self
             .menu_row
             .and_then(|index| self.results.get(index))
             .map(|row| row.usage.clone());
-        // 同一段输入沿用已选中的那一条。路径这一组是这次新接到最前面时，改选第一条。
-        let path_prepended = self.path_count == 0 && view.path_count > 0;
-        self.selected =
-            selection_after_refresh(previous.as_ref(), same_text, &view.rows, path_prepended);
+        self.selected = selection_after_refresh(
+            &mut self.pending_selection,
+            previous,
+            same_text,
+            &view.rows,
+            view.path_pending,
+        );
         self.results = view.rows;
         self.phase = view.phase;
         self.view_text = view.text;
@@ -809,7 +815,7 @@ impl Bar {
         self.file = view.file;
         self.file_unavailable = view.file_unavailable;
         self.path_up = view.path_up;
-        self.path_count = view.path_count;
+        self.path_pending = view.path_pending;
         // 在把新行交给界面之前记下光标。结果画出来时的那一次移动，位置没变就不改选中。
         self.rearm_hover();
         let visible_keys: Vec<IconKey> = self
@@ -856,7 +862,7 @@ impl Bar {
                     _ => None,
                 };
                 let icon = shell.or(web);
-                let kind = if matches!(row.detail, RowDetail::PathTimeout) {
+                let kind = if is_path_feedback(&row.detail) {
                     String::new()
                 } else {
                     group_label(row.group).to_owned()
@@ -932,7 +938,7 @@ impl Bar {
 
     fn shortcut_range(&self) -> std::ops::Range<usize> {
         let viewport = self.content_height.min(self.max_list);
-        shortcut_rows(&self.offsets, self.scroll_top, viewport)
+        shortcut_rows_for(&self.results, &self.offsets, self.scroll_top, viewport)
     }
 
     fn push_shortcuts(&mut self) {
@@ -1544,6 +1550,7 @@ impl Bar {
                 self.results.len(),
                 self.file,
                 self.file_unavailable,
+                self.path_pending,
             )
         } else if let Some(note) = self.status_note.as_deref() {
             note.to_owned()
@@ -1554,6 +1561,7 @@ impl Bar {
                 self.results.len(),
                 self.file,
                 self.file_unavailable,
+                self.path_pending,
             )
         };
         self.ui.set_status_is_error(self.error.is_some());
@@ -1855,7 +1863,7 @@ fn glyph(detail: &RowDetail) -> i32 {
         RowDetail::Browser { .. } => 5,
         RowDetail::WebSearch { .. } => 6,
         RowDetail::Web { .. } => 7,
-        RowDetail::PathTimeout => 3,
+        RowDetail::PathTimeout | RowDetail::PathUnavailable => 3,
     }
 }
 
@@ -1992,16 +2000,16 @@ impl Worker {
 }
 
 fn worker_main(dispatch: &Arc<Dispatch>, rx: &Receiver<Job>) {
-    // 路径线程只回报这次请求是否还有效。投递时再读 view，避免盖住随后合并的文件结果。
-    let (path_tx, path_rx) = mpsc::channel::<bool>();
+    // 路径线程只回报完成时的序号；投递时再核对是否仍为当前查询，避免旧结果刷回。
+    let (path_tx, path_rx) = mpsc::channel::<u64>();
     let mut deadline: Option<Instant> = None;
     let mut path_pending = 0u32;
     loop {
         if path_pending > 0
-            && let Ok(current) = path_rx.try_recv()
+            && let Ok(seq) = path_rx.try_recv()
         {
             path_pending = path_pending.saturating_sub(1);
-            if current {
+            if seq != 0 && dispatch.accepts(seq) {
                 post(Some(dispatch.view()), dispatch.load_visible_icons());
             }
             continue;
@@ -2028,11 +2036,12 @@ fn worker_main(dispatch: &Arc<Dispatch>, rx: &Receiver<Job>) {
                 path_pending = path_pending.saturating_add(1);
                 let tx = path_tx.clone();
                 let dispatch = Arc::clone(dispatch);
+                let seq = request.sequence();
                 let spawned = std::thread::Builder::new()
                     .name("lanwork-path-list".to_owned())
                     .spawn(move || {
                         let current = dispatch.complete_path(request);
-                        let _ = tx.send(current);
+                        let _ = tx.send(if current { seq } else { 0 });
                     });
                 if spawned.is_err() {
                     path_pending = path_pending.saturating_sub(1);
@@ -2048,7 +2057,9 @@ fn worker_main(dispatch: &Arc<Dispatch>, rx: &Receiver<Job>) {
             continue;
         };
         if report.sent {
-            post(Some(report.view), dispatch.load_visible_icons());
+            if report.accepted {
+                post(Some(report.view), dispatch.load_visible_icons());
+            }
         } else if report.view.file == FileProgress::Waiting {
             deadline = Some(Instant::now() + POLL_RETRY);
         }
