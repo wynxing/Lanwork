@@ -4,12 +4,12 @@
 //! 枚举用到的是快捷方式、注册表、`shell:AppsFolder`、目录变更和 `ShellExecuteExW`，
 //! 不创建窗口，所以留在本模块，不放进 `crates/app`。界面以后只调用这里。
 //!
-//! 便携应用、别名和隐藏的文件路径待定。调用方用 [`load_user_catalog`] 读入后交给
-//! [`AppIndex::set_user_catalog`]。`AppIndex::refresh` 仍是进程内重建，设置页入口还没有。
+//! 用户目录由调用方从 user-apps.json 读取并交给索引。系统缓存不保存用户覆盖。
 
 mod cache;
 mod catalog;
 mod index;
+mod manage;
 mod model;
 mod removal;
 mod rules;
@@ -23,6 +23,7 @@ pub use index::{
     AppHit, AppIndex, AppRefreshHandle, IndexError, RefreshFeedback, RefreshReport, WallEntry,
     format_refresh_feedback,
 };
+pub use manage::PortableForm;
 pub use model::{AppEntry, AppSource, LaunchTarget, SourceError, launch_key};
 pub use removal::{
     AfterUninstall, AppFootprint, Confidence, EMPTY_LEFTOVER_STATUS, Leftover, LeftoverKind,

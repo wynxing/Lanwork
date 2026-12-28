@@ -138,7 +138,9 @@ pub fn dedupe_entries(groups: &[&[AppEntry]]) -> Vec<AppEntry> {
                     if matches!(out[index].source, AppSource::AppPaths | AppSource::Path) {
                         out[index].source = AppSource::Portable;
                     }
-                } else if matches!(entry.source, AppSource::Portable | AppSource::Alias) {
+                } else if kept_is_portable
+                    || matches!(entry.source, AppSource::Portable | AppSource::Alias)
+                {
                     merge_alternates(&mut out[index], entry);
                 }
                 continue;
@@ -155,6 +157,7 @@ pub fn dedupe_entries(groups: &[&[AppEntry]]) -> Vec<AppEntry> {
 
 /// 同一启动目标已有系统条目时，搜索结果显示用户填的名称。
 fn adopt_user_name(kept: &mut AppEntry, portable: &AppEntry) {
+    kept.target = portable.target.clone();
     let previous = std::mem::replace(&mut kept.name, portable.name.clone());
     kept.alternate_names
         .retain(|name| !name.eq_ignore_ascii_case(kept.name.trim()));
@@ -503,13 +506,14 @@ mod tests {
         let portable = entry(
             "便携记事本",
             AppSource::Portable,
-            path_target(r"c:\windows\notepad.exe", "", None),
+            path_target(r"c:\windows\notepad.exe", "", Some(r"C:\Tools")),
         );
         let merged = dedupe_entries(&[
             std::slice::from_ref(&start),
             std::slice::from_ref(&portable),
         ]);
         assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].target, portable.target);
         assert_eq!(merged[0].name, "便携记事本");
         assert_eq!(merged[0].source, AppSource::StartMenu);
         assert_eq!(merged[0].alternate_names, vec!["记事本".to_owned()]);

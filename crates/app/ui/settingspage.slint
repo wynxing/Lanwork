@@ -1,4 +1,4 @@
-// 面板的设置页。左边四个分类，右边是当前分类的内容。
+// 面板的设置页。左边五个分类，右边是当前分类的内容。
 // 版式由这里决定，数据和动作在 Rust。
 // 控件只显示配置里的值；请求被拒绝或写盘失败时，Rust 重新推送原值，界面随之回到原状。
 //
@@ -45,6 +45,24 @@ export struct ImportLine {
 }
 
 export global SettingsPageData {
+    in-out property <int> section;
+    in property <[string]> app-names;
+    in property <[string]> app-targets;
+    // 0 列表，1 程序，2 仅编辑别名，3 移除确认。
+    in property <int> editor;
+    in property <string> editor-title;
+    in property <string> editor-error;
+    in property <bool> saving-app;
+    in-out property <string> app-name;
+    in-out property <string> app-path;
+    in-out property <string> app-args;
+    in-out property <string> app-dir;
+    in-out property <string> app-alias;
+    callback edit-app(int, bool);
+    callback browse-app();
+    callback save-app();
+    callback cancel-app();
+
     in property <bool> launch-at-startup;
     in property <[string]> corner-titles;
     in property <int> corner;
@@ -1045,10 +1063,180 @@ component NavItem inherits Rectangle {
     }
 }
 
+component AppField inherits Rectangle {
+    in property <Ink> c;
+    in property <string> label;
+    in property <string> hint;
+    in-out property <string> value;
+    in property <bool> browse;
+    height: 32px;
+    Text {
+        x: 0px; y: 0px; height: parent.height; width: 84px;
+        text: root.label;
+        color: root.c.secondary;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+    Field {
+        x: 84px;
+        width: parent.width - 84px - (root.browse ? 64px : 0px);
+        height: 32px;
+        source-text: root.value;
+        name: root.hint;
+        c: root.c;
+        enabled: !SettingsPageData.saving-app;
+        edited(text) => { root.value = text; }
+        committed(text) => { root.value = text; SettingsPageData.save-app(); }
+        escape => { SettingsPageData.cancel-app(); }
+    }
+    if browse: Btn {
+        x: parent.width - self.width;
+        y: 1px;
+        text: "选择";
+        enabled: !SettingsPageData.saving-app;
+        c: root.c;
+        clicked => { SettingsPageData.browse-app(); }
+    }
+}
+
+component CatalogPage inherits Rectangle {
+    in property <Ink> c;
+    property <bool> listing: SettingsPageData.editor == 0;
+    property <bool> removing: SettingsPageData.editor == 3;
+    Text {
+        x: 0px; y: 0px;
+        width: parent.width - (root.listing ? 92px : 0px);
+        height: 32px;
+        color: root.c.ink;
+        font-size: 16px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.listing ? "自定义应用" : SettingsPageData.editor-title;
+    }
+    if listing: Btn {
+        x: parent.width - self.width;
+        y: 1px;
+        text: "添加程序";
+        c: root.c;
+        clicked => { SettingsPageData.edit-app(-1, false); }
+    }
+    Rectangle { y: 44px; height: 1px; background: root.c.divider; }
+    if listing && SettingsPageData.app-names.length == 0: Text {
+        x: 0px; y: 68px;
+        height: 32px;
+        text: "添加程序后，可用名称或别名搜索。";
+        color: root.c.secondary;
+        font-size: 14px;
+    }
+    if listing: list := Flickable {
+        y: 46px;
+        width: parent.width;
+        height: max(0px, parent.height - 80px);
+        content-width: self.width;
+        content-height: max(self.height, SettingsPageData.app-names.length * 64px);
+        for name[i] in SettingsPageData.app-names: Rectangle {
+            y: i * 64px;
+            width: list.width;
+            height: 64px;
+            Text {
+                x: 0px; y: 10px; height: 22px; width: parent.width - 128px;
+                text: name; color: root.c.ink; font-size: 14px; overflow: elide;
+            }
+            Text {
+                x: 0px; y: 34px; height: 20px; width: parent.width - 128px;
+                text: SettingsPageData.app-targets[i]; color: root.c.secondary; font-size: 12px; overflow: elide;
+            }
+            Btn {
+                y: 17px; x: parent.width - 110px; text: "编辑"; c: root.c;
+                clicked => { SettingsPageData.edit-app(i, false); }
+            }
+            Btn {
+                y: 17px; x: parent.width - self.width; text: "移除"; c: root.c;
+                clicked => { SettingsPageData.edit-app(i, true); }
+            }
+            Rectangle { y: 63px; height: 1px; background: root.c.divider; }
+        }
+    }
+    if removing: Text {
+        y: 60px; height: 44px;
+        text: "只移除自定义入口和别名，保留磁盘上的程序。";
+        color: root.c.secondary; font-size: 14px; wrap: word-wrap;
+    }
+    if !listing && !removing: Flickable {
+        y: 58px;
+        width: parent.width;
+        height: max(0px,parent.height - 136px);
+        content-width: self.width;
+        content-height: max(self.height, SettingsPageData.editor == 1 ? 214px : 36px);
+        if SettingsPageData.editor == 1: AppField {
+            y: 0px;
+            width: parent.width;
+            c: root.c;
+            label: "显示名称";
+            hint: "留空使用程序文件名";
+            value <=> SettingsPageData.app-name;
+            browse: false;
+        }
+        if SettingsPageData.editor == 1: AppField {
+            y: 44px;
+            width: parent.width;
+            c: root.c;
+            label: "程序路径";
+            hint: "选择文件或粘贴 .exe 完整路径";
+            value <=> SettingsPageData.app-path;
+            browse: true;
+        }
+        if SettingsPageData.editor == 1: AppField {
+            y: 88px;
+            width: parent.width;
+            c: root.c;
+            label: "启动参数";
+            hint: "可选";
+            value <=> SettingsPageData.app-args;
+            browse: false;
+        }
+        if SettingsPageData.editor == 1: AppField {
+            y: 132px;
+            width: parent.width;
+            c: root.c;
+            label: "工作目录";
+            hint: "可选，填写文件夹完整路径";
+            value <=> SettingsPageData.app-dir;
+            browse: false;
+        }
+        AppField {
+            y: SettingsPageData.editor == 1 ? 176px : 0px;
+            width: parent.width;
+            c: root.c;
+            label: "搜索别名";
+            hint: "多个别名用逗号分隔";
+            value <=> SettingsPageData.app-alias;
+            browse: false;
+        }
+    }
+    Text {
+        y: parent.height - (root.listing ? 32px : 76px);
+        height: 34px; width: parent.width; color: root.c.critical;
+        text: SettingsPageData.editor-error; font-size: 13px; wrap: word-wrap; overflow: elide;
+    }
+    if !listing: Btn {
+        x: parent.width - 114px; y: parent.height - 32px;
+        c: root.c; text: "取消"; enabled: !SettingsPageData.saving-app;
+        clicked => { SettingsPageData.cancel-app(); }
+    }
+    if !listing: Btn {
+        x: parent.width - self.width; y: parent.height - 32px;
+        c: root.c; text: root.removing ? "移除" : "保存"; danger: root.removing;
+        enabled: !SettingsPageData.saving-app;
+        clicked => { SettingsPageData.save-app(); }
+    }
+}
+
 export component SettingsPage inherits Rectangle {
     in property <Ink> c;
     in property <bool> dark;
-    property <int> section: 0;
+    property <int> section <=> SettingsPageData.section;
     property <length> content-shift: SettingsPageData.import-recovered ? 36px : 0px;
 
     Rectangle {
@@ -1115,6 +1303,27 @@ export component SettingsPage inherits Rectangle {
                 }
             }
         }
+
+        NavItem {
+            y: 168px;
+            name: "自定义应用";
+            selected: root.section == 4;
+            c: root.c;
+            clicked => {
+                if root.section != 4 {
+                    root.section = 4;
+                    SettingsPageData.choose-section(4);
+                }
+            }
+        }
+    }
+
+    if root.section == 4: CatalogPage {
+        x: 148px;
+        y: root.content-shift + 12px;
+        width: parent.width - 164px;
+        height: parent.height - root.content-shift - 24px;
+        c: root.c;
     }
 
     // 启动时恢复过未完成的导入。每一类顶上都有这一句，下面的行跟着下移。

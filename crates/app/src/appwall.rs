@@ -255,7 +255,7 @@ pub(crate) fn reload() {
             return;
         }
         let text = wall.ui.get_text().to_string();
-        wall.publish(wall.dispatch.wall_apps(&text));
+        wall.publish(wall.filtered(&text));
     });
 }
 
@@ -365,6 +365,7 @@ impl Wall {
         self.failed.clear();
         self.inflight.clear();
         self.ui.invoke_scroll_to_top();
+        self.ui.set_history(0);
         self.publish(self.dispatch.wall_apps(""));
         self.ui.invoke_focus_filter();
         slint::Timer::single_shot(Duration::ZERO, || {
@@ -449,7 +450,15 @@ impl Wall {
         self.close_menu();
         self.scroll = 0;
         self.ui.invoke_scroll_to_top();
-        self.publish(self.dispatch.wall_apps(text));
+        self.publish(self.filtered(text));
+    }
+
+    fn filtered(&self, text: &str) -> Vec<lanwork_core::apps::WallEntry> {
+        match self.ui.get_history() {
+            1 => self.dispatch.wall_history(text, false),
+            2 => self.dispatch.wall_history(text, true),
+            _ => self.dispatch.wall_apps(text),
+        }
     }
 
     fn publish(&mut self, entries: Vec<lanwork_core::apps::WallEntry>) {
@@ -910,7 +919,7 @@ impl Wall {
             self.push_removal();
             if done.refreshed {
                 let text = self.ui.get_text().to_string();
-                self.publish(self.dispatch.wall_apps(&text));
+                self.publish(self.filtered(&text));
                 crate::searchbar::requery();
             }
             if let Some(message) = error {
@@ -925,7 +934,7 @@ impl Wall {
         }
         if done.refreshed {
             let text = self.ui.get_text().to_string();
-            self.publish(self.dispatch.wall_apps(&text));
+            self.publish(self.filtered(&text));
             crate::searchbar::requery();
         }
         if self.removal.is_none() {
@@ -998,7 +1007,7 @@ impl Wall {
                 self.notice = None;
                 self.push_notice();
                 let text = self.ui.get_text().to_string();
-                self.publish(self.dispatch.wall_apps(&text));
+                self.publish(self.filtered(&text));
                 crate::searchbar::requery();
             }
             Err(message) => {
@@ -1013,7 +1022,7 @@ impl Wall {
                 self.notice = None;
                 self.push_notice();
                 let text = self.ui.get_text().to_string();
-                self.publish(self.dispatch.wall_apps(&text));
+                self.publish(self.filtered(&text));
                 crate::panel::refresh_hidden_apps();
                 crate::searchbar::requery();
             }
@@ -1030,10 +1039,25 @@ impl Wall {
             return;
         }
         self.launching = true;
+        use lanwork_core::shell::RowAction;
+        let dispatch = Arc::clone(&self.dispatch);
+        let filter = self.ui.get_text().to_string();
         let spawned = std::thread::Builder::new()
             .name("lanwork-open".into())
             .spawn(move || {
                 let result = crate::searchbar::run_shell(&action);
+                if result.is_ok()
+                    && let RowAction::Shell(target)
+                    | RowAction::Elevated(target)
+                    | RowAction::RunAsUser(target) = &action
+                {
+                    let key = lanwork_core::dispatch::UsageKey::App(
+                        lanwork_core::apps::launch_key(target),
+                    );
+                    if dispatch.record_open_for_query(&key, &filter) {
+                        dispatch.flush_usage();
+                    }
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     with_wall(move |wall| wall.launched(result));
                 });

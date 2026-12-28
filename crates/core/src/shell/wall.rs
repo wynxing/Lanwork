@@ -14,7 +14,7 @@ pub const PAD_X: u32 = 36;
 /// 网格内容上下留白。
 pub const PAD_Y: u32 = 8;
 /// 过滤条的逻辑高度，与应用墙界面的 `filter-band` 相同。
-pub const FILTER_BAND: u32 = 84;
+pub const FILTER_BAND: u32 = 124;
 
 /// 一次排出来的网格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
