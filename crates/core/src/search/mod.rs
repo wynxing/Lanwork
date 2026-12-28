@@ -20,9 +20,10 @@ pub use order::{
     SearchGroup, ZeroFrequency, allocate_display, hit_kind_rank, rank_hits, sort_hits,
 };
 pub use path::{
-    DirItem, Listed, OPEN_FILE_LABEL, PATH_LIST_LIMIT, PATH_LIST_TIMEOUT, PathRead, PathRows,
-    READ_TIMEOUT_LABEL, arrange, expand_path, folder_completion, folder_tab_target, load_system,
-    looks_like_local_path, parent_directory, present,
+    DirItem, Listed, OPEN_FILE_LABEL, PATH_LIST_LIMIT, PATH_LIST_TIMEOUT, PATH_UNAVAILABLE_LABEL,
+    PathRead, PathRows, READ_TIMEOUT_LABEL, arrange, expand_path, folder_completion,
+    folder_tab_target, load_system, looks_like_local_path, open_folder_label, parent_directory,
+    present,
 };
 pub use pinyin::{
     CHARACTER_COUNT, COVERAGE, READINGS_SHA256, SOURCE_URL, SYLLABLE_COUNT, TABLE_RESIDENT_BYTES,

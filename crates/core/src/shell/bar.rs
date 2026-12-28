@@ -260,10 +260,20 @@ pub fn group_label(group: SearchGroup) -> &'static str {
     }
 }
 
-/// 没有壳层图标或网站图标时，是否画类型图形。收纳里的网页引用留空，不画地球。
+/// 这一条是不是仅展示状态的本机路径提示行（读取超时、目录不可用）。
+/// 这些行不显示类型、图标和 Alt+数字，也不响应 Enter、单击和右键菜单。
+#[must_use]
+pub fn is_path_feedback(detail: &RowDetail) -> bool {
+    matches!(detail, RowDetail::PathTimeout | RowDetail::PathUnavailable)
+}
+
+/// 没有壳层图标或网站图标时，是否画类型图形。收纳里的网页引用和路径状态行留空。
 #[must_use]
 pub fn draws_type_glyph(detail: &RowDetail) -> bool {
-    !matches!(detail, RowDetail::Web { .. } | RowDetail::PathTimeout)
+    !matches!(
+        detail,
+        RowDetail::Web { .. } | RowDetail::PathTimeout | RowDetail::PathUnavailable
+    )
 }
 
 /// 文件和文件夹在名称下方总是显示路径。收纳在名称下方总是显示所属分组。其它结果选中后才显示。
@@ -324,7 +334,7 @@ pub fn row_offsets(groups: &[SearchGroup]) -> (Vec<u32>, u32) {
     (offsets, y + LIST_PAD)
 }
 
-/// 结果区下方那一行。错误优先，其次「文件索引不可用」。没有任何结果并且文件阶段已经结束时是「没有结果」。
+/// 结果区下方那一行。错误优先，其次「文件索引不可用」。没有任何结果并且文件与路径阶段都已结束时是「没有结果」。
 #[must_use]
 pub fn status_line(
     error: Option<&str>,
@@ -332,6 +342,7 @@ pub fn status_line(
     rows: usize,
     file: FileProgress,
     file_unavailable: Option<&str>,
+    path_pending: bool,
 ) -> String {
     if let Some(error) = error {
         return error.to_owned();
@@ -342,7 +353,7 @@ pub fn status_line(
     if let Some(text) = file_unavailable {
         return text.to_owned();
     }
-    if rows == 0 && matches!(file, FileProgress::Settled | FileProgress::Idle) {
+    if rows == 0 && !path_pending && matches!(file, FileProgress::Settled | FileProgress::Idle) {
         return NO_RESULTS.to_owned();
     }
     String::new()
@@ -650,7 +661,8 @@ pub fn result_menu(detail: &RowDetail) -> Option<Vec<ResultMenuItem>> {
         RowDetail::Browser { .. }
         | RowDetail::Todo { .. }
         | RowDetail::WebSearch { .. }
-        | RowDetail::PathTimeout => None,
+        | RowDetail::PathTimeout
+        | RowDetail::PathUnavailable => None,
     }
 }
 
@@ -824,6 +836,20 @@ pub fn shortcut_rows(offsets: &[u32], scroll_top: f32, viewport: u32) -> std::op
     start..start + count
 }
 
+/// 带行详情的快捷键区间。结果只包含路径状态提示行（读取超时、目录不可用）时不编号。
+#[must_use]
+pub fn shortcut_rows_for(
+    rows: &[SearchRow],
+    offsets: &[u32],
+    scroll_top: f32,
+    viewport: u32,
+) -> std::ops::Range<usize> {
+    if rows.is_empty() || rows.iter().all(|row| is_path_feedback(&row.detail)) {
+        return 0..0;
+    }
+    shortcut_rows(offsets, scroll_top, viewport)
+}
+
 /// Alt+数字对应的行号。`digit` 是 1 至 9；超出完整可见的行时没有动作。
 #[must_use]
 pub fn shortcut_target(rows: std::ops::Range<usize>, digit: u32) -> Option<usize> {
@@ -968,18 +994,28 @@ pub fn reselect(previous: Option<&UsageKey>, same_text: bool, rows: &[SearchRow]
         .unwrap_or(0)
 }
 
-/// 同一段输入的后续结果沿用 [`reselect`]。`path_prepended` 为真时，路径这一组刚接到最前面，选中新的第一条。
+/// 路径重查的等待视图没有可执行行。只跨同一输入的等待阶段保留键，
+/// 最终视图（包括空结果和错误）消费这个键，输入改变则直接丢弃。
 #[must_use]
 pub fn selection_after_refresh(
+    pending: &mut Option<UsageKey>,
     previous: Option<&UsageKey>,
     same_text: bool,
     rows: &[SearchRow],
-    path_prepended: bool,
+    path_pending: bool,
 ) -> usize {
-    if path_prepended {
+    if !same_text {
+        *pending = None;
         return 0;
     }
-    reselect(previous, same_text, rows)
+    if path_pending {
+        if let Some(key) = previous {
+            *pending = Some(key.clone());
+        }
+        return 0;
+    }
+    let saved = pending.take();
+    reselect(previous.or(saved.as_ref()), same_text, rows)
 }
 
 #[cfg(test)]
@@ -1102,24 +1138,61 @@ mod tests {
 
     #[test]
     fn status_line_order() {
-        use FileProgress::{InFlight, Settled, Waiting};
+        use FileProgress::{Idle, InFlight, Settled, Waiting};
         assert_eq!(
-            status_line(Some("启动失败"), ViewPhase::Results, 3, Settled, Some("x")),
+            status_line(
+                Some("启动失败"),
+                ViewPhase::Results,
+                3,
+                Settled,
+                Some("x"),
+                false
+            ),
             "启动失败"
         );
         assert_eq!(
-            status_line(None, ViewPhase::Results, 3, Settled, Some("文件索引不可用")),
+            status_line(
+                None,
+                ViewPhase::Results,
+                3,
+                Settled,
+                Some("文件索引不可用"),
+                false
+            ),
             "文件索引不可用"
         );
         assert_eq!(
-            status_line(None, ViewPhase::Results, 0, Settled, None),
+            status_line(None, ViewPhase::Results, 0, Settled, None, false),
             NO_RESULTS
         );
-        assert_eq!(status_line(None, ViewPhase::Results, 0, Waiting, None), "");
-        assert_eq!(status_line(None, ViewPhase::Results, 0, InFlight, None), "");
-        assert_eq!(status_line(None, ViewPhase::Results, 2, Settled, None), "");
-        assert_eq!(status_line(None, ViewPhase::Capture, 0, Settled, None), "");
-        assert_eq!(status_line(None, ViewPhase::Empty, 0, Settled, None), "");
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Idle, None, false),
+            NO_RESULTS
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Idle, None, true),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Waiting, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, InFlight, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 2, Settled, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Capture, 0, Settled, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Empty, 0, Settled, None, false),
+            ""
+        );
     }
 
     fn app(target: LaunchTarget) -> RowDetail {
@@ -1791,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn file_merge_keeps_the_row_and_a_new_path_group_selects_the_first() {
+    fn file_merge_keeps_the_row_and_new_input_selects_the_first() {
         let web = SearchRow {
             group: SearchGroup::WebSearch,
             kind: None,
@@ -1806,15 +1879,67 @@ mod tests {
         let file = row("indexed");
         let with_file = vec![file, web.clone()];
         assert_eq!(
-            selection_after_refresh(Some(&UsageKey::WebSearch), true, &with_file, false),
+            selection_after_refresh(
+                &mut None,
+                Some(&UsageKey::WebSearch),
+                true,
+                &with_file,
+                false
+            ),
             1,
             "文件结果接在后面时，原来选中的网页搜索留在新位置"
         );
         let with_path = vec![row("a-dir"), web];
         assert_eq!(
-            selection_after_refresh(Some(&UsageKey::WebSearch), true, &with_path, true),
+            selection_after_refresh(
+                &mut None,
+                Some(&UsageKey::WebSearch),
+                false,
+                &with_path,
+                false
+            ),
             0,
-            "路径这一组新接到最前面时选中第一条"
+            "输入改变时选中第一条"
+        );
+    }
+
+    #[test]
+    fn path_refresh_preserves_target_through_empty_views_and_never_reuses_a_stale_key() {
+        let mut saved = None;
+        let original = [row("alpha.txt"), row("beta.txt")];
+        let beta = &original[1].usage;
+        let reordered = [row("a.txt"), row("alpha.txt"), row("beta.txt")];
+        for _ in 0..2 {
+            assert_eq!(
+                selection_after_refresh(&mut saved, Some(beta), true, &[], true),
+                0
+            );
+            assert_eq!(
+                selection_after_refresh(&mut saved, None, true, &[], true),
+                0
+            );
+            assert_eq!(saved.as_ref(), Some(beta));
+            let selected = selection_after_refresh(&mut saved, None, true, &reordered, false);
+            assert_eq!(selected, 2);
+            assert_eq!(
+                row_action(&reordered[selected].detail, EnterChord::Plain),
+                Some(RowAction::Shell(path_target("beta.txt")))
+            );
+            assert!(saved.is_none());
+        }
+        for final_rows in [&original[..1], &[][..]] {
+            let _ = selection_after_refresh(&mut saved, Some(beta), true, &[], true);
+            assert_eq!(
+                selection_after_refresh(&mut saved, None, true, final_rows, false),
+                0
+            );
+            assert!(saved.is_none());
+        }
+        let _ = selection_after_refresh(&mut saved, Some(beta), true, &[], true);
+        let _ = selection_after_refresh(&mut saved, None, false, &[], true);
+        assert_eq!(
+            selection_after_refresh(&mut saved, None, true, &original, false),
+            0
         );
     }
 
@@ -1981,6 +2106,50 @@ mod tests {
             .is_none()
         );
         assert!(result_menu(&RowDetail::PathTimeout).is_none());
+        assert!(result_menu(&RowDetail::PathUnavailable).is_none());
+        assert!(is_path_feedback(&RowDetail::PathTimeout));
+        assert!(is_path_feedback(&RowDetail::PathUnavailable));
+        assert!(!draws_type_glyph(&RowDetail::PathTimeout));
+        assert!(!draws_type_glyph(&RowDetail::PathUnavailable));
+        assert!(row_action(&RowDetail::PathTimeout, EnterChord::Plain).is_none());
+        assert!(row_action(&RowDetail::PathUnavailable, EnterChord::Plain).is_none());
+        assert!(row_action(&RowDetail::PathUnavailable, EnterChord::Ctrl).is_none());
+
+        let feedback_rows = vec![SearchRow {
+            group: SearchGroup::File,
+            kind: None,
+            usage: UsageKey::PathUnavailable,
+            label: "目录不可用".to_owned(),
+            location: String::new(),
+            icon: None,
+            detail: RowDetail::PathUnavailable,
+        }];
+        let (offsets, height) = row_offsets(&[SearchGroup::File]);
+        assert_eq!(
+            shortcut_rows_for(&feedback_rows, &offsets, 0.0, height),
+            0..0
+        );
+
+        let folder_rows = vec![SearchRow {
+            group: SearchGroup::Folder,
+            kind: None,
+            usage: UsageKey::Folder(r"C:\tmp".to_owned()),
+            label: "打开 tmp".to_owned(),
+            location: r"C:\tmp".to_owned(),
+            icon: None,
+            detail: RowDetail::Folder {
+                path: r"C:\tmp".to_owned(),
+            },
+        }];
+        let (folder_offsets, folder_height) = row_offsets(&[SearchGroup::Folder]);
+        assert_eq!(
+            shortcut_rows_for(&folder_rows, &folder_offsets, 0.0, folder_height),
+            0..1
+        );
+        assert_eq!(
+            row_action(&folder_rows[0].detail, EnterChord::Plain),
+            Some(RowAction::Shell(path_target(r"C:\tmp")))
+        );
     }
 
     #[test]

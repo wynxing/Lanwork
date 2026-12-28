@@ -98,7 +98,11 @@ pub(crate) fn rank_weight(book: &UsageBook, query_hash: Option<&str>, key: &Usag
 
 impl UsageBook {
     fn record(&mut self, key: &UsageKey, query: &str) -> bool {
-        if matches!(key, UsageKey::WebSearch | UsageKey::PathTimeout) || key_blank(key) {
+        if matches!(
+            key,
+            UsageKey::WebSearch | UsageKey::PathTimeout | UsageKey::PathUnavailable
+        ) || key_blank(key)
+        {
             return false;
         }
         let count = self.items.entry(key.clone()).or_insert(0);
@@ -208,7 +212,7 @@ fn alive(key: &UsageKey, keep: &UsageKeep) -> bool {
                     .contains(&UsageKeep::shelf_token(group_id, path))
         }
         UsageKey::Web(url) => !keep.shelves_known || keep.webs.contains(url),
-        UsageKey::WebSearch | UsageKey::PathTimeout => false,
+        UsageKey::WebSearch | UsageKey::PathTimeout | UsageKey::PathUnavailable => false,
         UsageKey::App(_) | UsageKey::Browser(_) | UsageKey::File(_) | UsageKey::Folder(_) => true,
     }
 }
@@ -224,7 +228,7 @@ fn key_blank(key: &UsageKey) -> bool {
         UsageKey::ShelfFile { group_id, path } | UsageKey::ShelfFolder { group_id, path } => {
             group_id.trim().is_empty() || path.trim().is_empty()
         }
-        UsageKey::WebSearch | UsageKey::PathTimeout => true,
+        UsageKey::WebSearch | UsageKey::PathTimeout | UsageKey::PathUnavailable => true,
     }
 }
 
@@ -241,6 +245,7 @@ fn sort_token(key: &UsageKey) -> String {
         UsageKey::ShelfFolder { group_id, path } => format!("shelfFolder\n{group_id}\n{path}"),
         UsageKey::WebSearch => "webSearch".to_owned(),
         UsageKey::PathTimeout => "pathTimeout".to_owned(),
+        UsageKey::PathUnavailable => "pathUnavailable".to_owned(),
     }
 }
 
@@ -415,7 +420,7 @@ impl RowDto {
                 row.group_id = group_id.clone();
                 row.path = path.clone();
             }
-            UsageKey::WebSearch | UsageKey::PathTimeout => return None,
+            UsageKey::WebSearch | UsageKey::PathTimeout | UsageKey::PathUnavailable => return None,
         }
         if key_blank(key) { None } else { Some(row) }
     }
@@ -811,6 +816,7 @@ mod tests {
         assert_eq!(again.query_count_text(&todo("t1"), "pow"), 1);
         assert!(!again.record(&UsageKey::WebSearch, "pow"));
         assert!(!again.record(&UsageKey::PathTimeout, r"C:\hang"));
+        assert!(!again.record(&UsageKey::PathUnavailable, r"C:\missing\"));
     }
 
     fn hit(id: u64, kind: HitKind) -> Hit {

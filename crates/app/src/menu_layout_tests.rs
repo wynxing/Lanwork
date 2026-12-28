@@ -280,3 +280,192 @@ fn right_arrow_opens_the_menu_only_when_the_caret_is_at_the_end() {
         ui.get_text()
     );
 }
+
+#[test]
+fn path_keys_route_tab_ctrl_backspace_enter_and_alt_one() {
+    use slint::platform::Key;
+
+    let (ui, _window) = open();
+    ui.set_text(r"C:\tmp".into());
+    ui.set_rows(ModelRc::new(VecModel::from(vec![BarRow {
+        label_head: "打开 tmp".into(),
+        label_match: String::new().into(),
+        label_tail: String::new().into(),
+        kind: "文件夹".into(),
+        location: r"C:\tmp".into(),
+        location_always: true,
+        icon: slint::Image::default(),
+        has_icon: false,
+        draw_glyph: true,
+        glyph: 4,
+        y: ROW_Y,
+        group_start: false,
+    }])));
+    ui.set_first_shortcut(0);
+    ui.set_end_shortcut(1);
+    ui.invoke_focus_input();
+    slint::platform::update_timers_and_animations();
+
+    let tabbed = Rc::new(Cell::new(0));
+    let went_up = Rc::new(Cell::new(0));
+    let entered = Rc::new(Cell::new(0));
+    let shortcuts = Rc::new(RefCell::new(Vec::new()));
+    {
+        let tabbed = Rc::clone(&tabbed);
+        let ui_tab = ui.clone_strong();
+        ui.on_complete_folder(move || {
+            tabbed.set(tabbed.get() + 1);
+            ui_tab.invoke_replace_input(r"C:\tmp\".into(), 7);
+            true
+        });
+        let went_up = Rc::clone(&went_up);
+        let ui_up = ui.clone_strong();
+        ui.on_path_up(move || {
+            went_up.set(went_up.get() + 1);
+            ui_up.invoke_replace_input(r"C:\".into(), 3);
+            true
+        });
+        let entered = Rc::clone(&entered);
+        ui.on_enter(move |ctrl, shift, alt, meta| {
+            if !ctrl && !shift && !alt && !meta {
+                entered.set(entered.get() + 1);
+            }
+        });
+        let shortcuts = Rc::clone(&shortcuts);
+        ui.on_shortcut(move |digit| shortcuts.borrow_mut().push(digit));
+    }
+
+    press(&ui, &slint::SharedString::from(Key::Return));
+    assert_eq!(entered.get(), 1, "Enter 打开首条");
+
+    key(&ui, &slint::SharedString::from(Key::Alt), true);
+    press(&ui, "1");
+    key(&ui, &slint::SharedString::from(Key::Alt), false);
+    assert_eq!(*shortcuts.borrow(), [1], "Alt+1 打开首条");
+
+    press(&ui, &slint::SharedString::from(Key::Tab));
+    assert_eq!(tabbed.get(), 1, "Tab 补全目录并进入下一层");
+    assert_eq!(ui.get_text().as_str(), r"C:\tmp\");
+
+    key(&ui, &slint::SharedString::from(Key::Control), true);
+    press(&ui, &slint::SharedString::from(Key::Backspace));
+    key(&ui, &slint::SharedString::from(Key::Control), false);
+    assert_eq!(went_up.get(), 1, "Ctrl+Backspace 返回上一级");
+    assert_eq!(ui.get_text().as_str(), r"C:\");
+}
+
+/// 路径直达、列一层与目录不可用的静态画面。默认不跑，避免测试写文件。
+/// `LANWORK_PATH_SHOTS=/tmp/path-shots cargo test --bin lanwork path_direct_open_shots -- --ignored --exact`
+#[test]
+#[ignore]
+fn path_direct_open_shots() {
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+
+    let dir = std::env::var("LANWORK_PATH_SHOTS").unwrap_or_else(|_| "/tmp/path-shots".into());
+    std::fs::create_dir_all(&dir).expect("shot dir");
+    let (ui, window) = open();
+    ui.set_dark(false);
+
+    let paint = |name: &str, height: u32| {
+        const WIDTH: u32 = 680;
+        window.set_size(slint::PhysicalSize::new(WIDTH, height));
+        ui.window()
+            .set_size(slint::PhysicalSize::new(WIDTH, height));
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        let w = WIDTH as usize;
+        let h = height as usize;
+        let rendered = window.draw_if_needed(|renderer| {
+            let mut buffer = vec![PremultipliedRgbaColor::default(); w * h];
+            renderer.render(&mut buffer, w);
+            let mut file = std::fs::File::create(format!("{dir}/{name}.ppm")).expect("ppm");
+            use std::io::Write;
+            write!(file, "P6\n{w} {h}\n255\n").expect("header");
+            for pixel in buffer {
+                file.write_all(&[pixel.red, pixel.green, pixel.blue])
+                    .expect("pixel");
+            }
+        });
+        assert!(rendered, "frame {name} should render");
+    };
+
+    ui.set_text(r"C:\tmp".into());
+    ui.set_rows(ModelRc::new(VecModel::from(vec![BarRow {
+        label_head: "打开 tmp".into(),
+        label_match: String::new().into(),
+        label_tail: String::new().into(),
+        kind: "文件夹".into(),
+        location: r"C:\tmp".into(),
+        location_always: true,
+        icon: slint::Image::default(),
+        has_icon: false,
+        draw_glyph: true,
+        glyph: 4,
+        y: ROW_Y,
+        group_start: false,
+    }])));
+    ui.set_list_content_height(ROW_Y + ROW_H + ROW_Y);
+    ui.set_selected(0);
+    ui.set_first_shortcut(0);
+    ui.set_end_shortcut(1);
+    ui.set_status(String::new().into());
+    paint("direct-open-c-tmp", 120);
+
+    ui.set_text(r"C:\tmp\".into());
+    ui.set_rows(ModelRc::new(VecModel::from(vec![
+        BarRow {
+            label_head: "sessions".into(),
+            label_match: String::new().into(),
+            label_tail: String::new().into(),
+            kind: "文件夹".into(),
+            location: r"C:\tmp\sessions".into(),
+            location_always: true,
+            icon: slint::Image::default(),
+            has_icon: false,
+            draw_glyph: true,
+            glyph: 4,
+            y: ROW_Y,
+            group_start: false,
+        },
+        BarRow {
+            label_head: "readme.txt".into(),
+            label_match: String::new().into(),
+            label_tail: String::new().into(),
+            kind: "文件".into(),
+            location: r"C:\tmp\readme.txt".into(),
+            location_always: true,
+            icon: slint::Image::default(),
+            has_icon: false,
+            draw_glyph: true,
+            glyph: 3,
+            y: ROW_Y + ROW_H + 10.0,
+            group_start: true,
+        },
+    ])));
+    ui.set_list_content_height(ROW_Y + ROW_H + 10.0 + ROW_H + ROW_Y);
+    ui.set_selected(0);
+    ui.set_first_shortcut(0);
+    ui.set_end_shortcut(2);
+    paint("browse-c-tmp-slash", 180);
+
+    ui.set_text(r"C:\missing\".into());
+    ui.set_rows(ModelRc::new(VecModel::from(vec![BarRow {
+        label_head: "目录不可用".into(),
+        label_match: String::new().into(),
+        label_tail: String::new().into(),
+        kind: String::new().into(),
+        location: String::new().into(),
+        location_always: false,
+        icon: slint::Image::default(),
+        has_icon: false,
+        draw_glyph: false,
+        glyph: 3,
+        y: ROW_Y,
+        group_start: false,
+    }])));
+    ui.set_list_content_height(ROW_Y + ROW_H + ROW_Y);
+    ui.set_selected(0);
+    ui.set_first_shortcut(0);
+    ui.set_end_shortcut(0);
+    paint("unavailable-dir", 120);
+}
