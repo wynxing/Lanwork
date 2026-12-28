@@ -289,6 +289,200 @@ fn directory_watch_adds_a_shortcut_from_the_extra_directory() {
 }
 
 #[test]
+fn apps_folder_audit_and_unified_wall_discovery_on_windows() {
+    let audit = super::store::audit_apps_folder().expect("apps folder audit");
+    eprintln!(
+        "AppsFolder audit: total={} accepted={} missing_aumid={} hidden={} not_package_aumid={} invalid_display_name={}",
+        audit.total,
+        audit.accepted.len(),
+        audit.missing_aumid,
+        audit.hidden,
+        audit.not_package_aumid,
+        audit.invalid_display_name,
+    );
+    for sample in audit.accepted.iter().take(10) {
+        eprintln!(
+            "  store sample: name={:?} target={:?} alts={:?}",
+            sample.name, sample.target, sample.alternate_names
+        );
+    }
+    assert!(audit.total > 0, "shell:AppsFolder 应该返回系统应用项");
+    for entry in &audit.accepted {
+        assert_eq!(entry.source, AppSource::Store);
+        assert!(crate::apps::rules::is_valid_store_display_name(&entry.name));
+        let LaunchTarget::Aumid { aumid } = &entry.target else {
+            panic!("商店应用必须是 AUMID");
+        };
+        assert!(
+            is_package_aumid(aumid),
+            "非打包 AUMID 不应进入商店来源: {aumid}"
+        );
+        let icon = crate::dispatch::icon_of(entry).expect("store app should have an icon key");
+        assert_eq!(icon.path, format!(r"shell:AppsFolder\{aumid}"));
+    }
+
+    let temp = TempDir::new();
+    let index = open_with(OpenOptions {
+        cache_path: temp.path().join("apps.json"),
+        extra_shortcut_dir: None,
+        watch: false,
+        background_rebuild: true,
+        debounce: Duration::from_millis(50),
+        enumerator: None,
+        cache_log: None,
+        user_catalog: crate::apps::UserCatalog::default(),
+    })
+    .unwrap();
+    let report = index.wait_idle().expect("windows full rebuild");
+    assert!(
+        report.errors.is_empty(),
+        "系统来源枚举报错: {:?}",
+        report.errors
+    );
+
+    let wall = index.wall("");
+    assert!(
+        wall.iter()
+            .any(|item| item.entry.source == AppSource::StartMenu),
+        "应用墙应包含开始菜单里的传统桌面应用"
+    );
+    assert!(
+        wall.iter()
+            .all(|item| item.entry.source != AppSource::Path
+                && item.entry.source != AppSource::AppPaths),
+        "应用墙不应铺满 PATH 或仅来自 App Paths 的命令"
+    );
+    if let Some(store_sample) = audit.accepted.first() {
+        let key = launch_key(&store_sample.target);
+        assert!(
+            wall.iter()
+                .any(|item| launch_key(&item.entry.target) == key),
+            "商店/系统打包应用 {:?} 应出现在空筛选应用墙",
+            store_sample.name
+        );
+        let filtered = index.wall(&store_sample.name);
+        assert!(
+            filtered
+                .iter()
+                .any(|item| launch_key(&item.entry.target) == key),
+            "商店/系统打包应用 {:?} 应出现在关键词筛选应用墙",
+            store_sample.name
+        );
+        let searched = index.query(&store_sample.name);
+        assert!(
+            searched
+                .iter()
+                .any(|hit| launch_key(&hit.entry.target) == key),
+            "商店/系统打包应用 {:?} 应出现在搜索结果",
+            store_sample.name
+        );
+        let icon_key = crate::dispatch::icon_of(&store_sample).expect("icon key");
+        let loaded = crate::dispatch::IconLoader::load(&mut crate::dispatch::ShellIcons, &icon_key);
+        eprintln!(
+            "  store icon probe: key={} loaded={}",
+            icon_key.path,
+            loaded.is_some()
+        );
+    }
+}
+
+#[test]
+fn shallow_directory_watch_auto_updates_store_apps_on_install_and_uninstall() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let temp = TempDir::new();
+    let cache = temp.path().join("cache");
+    let packages = temp.path().join("packages");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&packages).unwrap();
+
+    struct MockStoreWatchDir(PathBuf);
+
+    impl SourceEnumerator for MockStoreWatchDir {
+        fn enumerate(&mut self, source: AppSource) -> Result<Vec<crate::apps::AppEntry>, String> {
+            if source != AppSource::Store {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for item in std::fs::read_dir(&self.0)
+                .map_err(|err| err.to_string())?
+                .flatten()
+            {
+                if item.path().is_dir() {
+                    let family = item.file_name().to_string_lossy().into_owned();
+                    let aumid = format!("{family}!App");
+                    if is_package_aumid(&aumid) {
+                        out.push(crate::apps::AppEntry {
+                            name: "模拟商店应用".into(),
+                            source: AppSource::Store,
+                            target: LaunchTarget::Aumid { aumid },
+                            icon_path: None,
+                            icon_index: 0,
+                            source_path: None,
+                            alternate_names: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn watch_shallow_directories(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let index = open_with(OpenOptions {
+        cache_path: cache.join("apps.json"),
+        extra_shortcut_dir: None,
+        watch: true,
+        background_rebuild: true,
+        debounce: Duration::from_millis(150),
+        enumerator: Some(Box::new(MockStoreWatchDir(packages.clone()))),
+        cache_log: None,
+        user_catalog: crate::apps::UserCatalog::default(),
+    })
+    .unwrap();
+    index.wait_idle().expect("initial");
+    let updates = Arc::new(AtomicUsize::new(0));
+    let updates_cb = Arc::clone(&updates);
+    index.set_on_published(Arc::new(move || {
+        updates_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert!(index.wall("").is_empty());
+
+    // 模拟安装商店包目录：无需手动刷新或重启，自动进入搜索与应用墙。
+    let pkg_dir = packages.join("Contoso.AutoStore_8wekyb3d8bbwe");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !index.wall("模拟商店").is_empty() && !index.query("模拟商店").is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !index.wall("模拟商店").is_empty(),
+        "商店包目录新建后应自动刷新进应用墙"
+    );
+    assert!(updates.load(Ordering::SeqCst) >= 1);
+
+    // 模拟卸载商店包目录：自动从搜索与应用墙消失。
+    std::fs::remove_dir_all(&pkg_dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if index.wall("").is_empty() && index.query("模拟商店").is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("商店包目录移除后应自动从索引消失");
+}
+
+#[test]
 fn launch_passes_args_and_working_directory_to_cmd() {
     let temp = TempDir::new();
     std::fs::write(temp.path().join("probe.txt"), b"ok").unwrap();

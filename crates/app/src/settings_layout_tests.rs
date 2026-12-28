@@ -328,10 +328,60 @@ fn restore_asks_for_the_hidden_app_under_the_pointer() {
         data.on_restore_hidden(move |index| restored.borrow_mut().push(index));
     }
     open_section(&ui, 3.0);
-    // 上边距 8、更新块 88、「外部 AI」一行 48、节标题 40，然后第一条右侧的「恢复」。
-    let y = PAGE_Y + 8.0 + 88.0 + 48.0 + 40.0 + 22.0;
+    // 上边距 8、更新块 88、「外部 AI」一行 48、「应用索引」一行 48、节标题 40，然后第一条右侧的「恢复」。
+    let y = PAGE_Y + 8.0 + 88.0 + 48.0 + 48.0 + 40.0 + 22.0;
     click(&ui, WIDTH as f32 - 16.0 - 24.0, y);
     assert_eq!(*restored.borrow(), [0]);
+}
+
+#[test]
+fn apps_refresh_row_requests_refresh_and_does_not_overlap() {
+    let (ui, window) = open(false);
+    open_section(&ui, 3.0);
+    let data = ui.global::<SettingsPageData>();
+    let refreshes = Rc::new(Cell::new(0));
+    {
+        let refreshes = Rc::clone(&refreshes);
+        data.on_refresh_apps(move || refreshes.set(refreshes.get() + 1));
+    }
+    assert_eq!(data.get_apps_refresh_action().as_str(), "刷新应用");
+    assert!(data.get_apps_refresh_enabled());
+
+    for width in [WIDTH as f32, NARROW_PANEL] {
+        ui.set_panel_width(width);
+        data.set_apps_refresh_status("商店应用刷新失败，已保留上次结果".into());
+        data.set_apps_refresh_error(true);
+        pump(&ui, &window);
+        let row = data.get_apps_refresh_row();
+        let btn = data.get_apps_refresh_btn();
+        let status = data.get_apps_refresh_status_box();
+        assert!(row.shown && btn.shown && status.shown);
+        assert_apart("刷新状态和按钮", &status, &btn);
+        assert!(
+            btn.x + btn.w <= row.x + row.w + 0.5,
+            "刷新按钮超出右缘 {} > {}",
+            btn.x + btn.w,
+            row.x + row.w
+        );
+        assert!(
+            status.x + status.w <= btn.x + 0.5,
+            "刷新状态压住按钮 {} > {}",
+            status.x + status.w,
+            btn.x
+        );
+    }
+
+    ui.set_panel_width(WIDTH as f32);
+    pump(&ui, &window);
+    let btn = data.get_apps_refresh_btn();
+    click(&ui, btn.x + btn.w / 2.0, btn.y + btn.h / 2.0);
+    assert_eq!(refreshes.get(), 1, "点击刷新应用发出请求");
+
+    data.set_apps_refresh_enabled(false);
+    data.set_apps_refresh_action("正在刷新".into());
+    slint::platform::update_timers_and_animations();
+    click(&ui, btn.x + btn.w / 2.0, btn.y + btn.h / 2.0);
+    assert_eq!(refreshes.get(), 1, "正在刷新时不再重复发出请求");
 }
 
 #[test]

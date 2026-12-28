@@ -5,10 +5,11 @@
 use std::path::Path;
 
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    ShellExecuteExW,
+    AO_NOERRORUI, ApplicationActivationManager, IApplicationActivationManager, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::core::w;
 
@@ -95,6 +96,7 @@ pub fn launch_as_user(target: &LaunchTarget) -> Result<(), LaunchError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Verb {
     Open,
     RunAs,
@@ -128,8 +130,34 @@ fn launch_inner(
     wait: bool,
     verb: Verb,
 ) -> Result<Option<windows::Win32::Foundation::HANDLE>, LaunchError> {
+    if !wait
+        && verb == Verb::Open
+        && let LaunchTarget::Aumid { aumid } = target
+        && activate_aumid(aumid).is_ok()
+    {
+        return Ok(None);
+    }
     let (file, args, directory) = command_line(target);
     execute(&file, &args, directory, show, wait, verb)
+}
+
+/// 商店应用优先走官方 `IApplicationActivationManager::ActivateApplication`；
+/// 不可用时再回退到 `ShellExecuteExW("shell:AppsFolder\\<AUMID>")`。
+fn activate_aumid(aumid: &str) -> Result<u32, String> {
+    comutil::ensure_com()?;
+    let aumid = aumid.trim();
+    if aumid.is_empty() {
+        return Err("AUMID 为空".to_owned());
+    }
+    let wide = comutil::wide_null(aumid);
+    // SAFETY: ApplicationActivationManager 为本地 COM 服务；wide 以 0 结尾并在调用期间有效。
+    let manager: IApplicationActivationManager =
+        unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
+            .map_err(|err| format!("激活管理器不可用: {err}"))?;
+    unsafe {
+        manager.ActivateApplication(pcwstr(&wide), windows::core::PCWSTR::null(), AO_NOERRORUI)
+    }
+    .map_err(|err| format!("商店应用激活失败: {err}"))
 }
 
 fn execute(

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lanwork_core::apps::{RefreshReport, format_refresh_feedback};
 use lanwork_core::backup::{self, BackupCommands, MigrateError, overview_text};
 use lanwork_core::config::{
     CLOCK_FORMAT_ERROR, ConfigCommands, QuietHours, SNOOZE_DAYS_ERROR, default_quiet_hours,
@@ -80,6 +81,10 @@ pub(crate) struct SettingsPage {
     external_name_reset: Cell<i32>,
     /// 设置页开着时刷新「已连接」。会话空闲后这一行自己回到「未连接」。
     session_timer: slint::Timer,
+    /// 手动刷新应用索引正在后台执行。进行中按钮禁用，不阻塞界面。
+    apps_refreshing: Cell<bool>,
+    apps_refresh_status: RefCell<String>,
+    apps_refresh_error: Cell<bool>,
 }
 
 enum Hold {
@@ -138,6 +143,7 @@ impl SettingsPage {
         data.on_restore_hidden(|index| {
             with_settings(move |page, ui| page.restore_hidden(ui, index));
         });
+        data.on_refresh_apps(|| with_settings(SettingsPage::refresh_apps));
         data.on_set_external_ai(|enabled| {
             with_settings(move |page, ui| page.set_external_ai(ui, enabled));
         });
@@ -175,6 +181,9 @@ impl SettingsPage {
             shown_token: RefCell::new(None),
             external_name_reset: Cell::new(0),
             session_timer: slint::Timer::default(),
+            apps_refreshing: Cell::new(false),
+            apps_refresh_status: RefCell::new(String::new()),
+            apps_refresh_error: Cell::new(false),
         };
         page.push(ui);
         page
@@ -273,7 +282,94 @@ impl SettingsPage {
         self.field_reset.set(reset);
         data.set_field_reset(reset);
         self.push_hidden(ui);
+        self.push_apps_refresh(ui);
         self.push_external(ui);
+    }
+
+    fn push_apps_refresh(&self, ui: &Panel) {
+        let data = ui.global::<SettingsPageData>();
+        let refreshing = self.apps_refreshing.get();
+        data.set_apps_refresh_action(
+            if refreshing {
+                "正在刷新"
+            } else {
+                "刷新应用"
+            }
+            .into(),
+        );
+        data.set_apps_refresh_enabled(self.apps.is_some() && !refreshing);
+        data.set_apps_refresh_status(self.apps_refresh_status.borrow().as_str().into());
+        data.set_apps_refresh_error(self.apps_refresh_error.get());
+    }
+
+    fn refresh_apps(&mut self, ui: &Panel) {
+        if self.apps_refreshing.get() {
+            return;
+        }
+        self.cancel_recording(ui);
+        let Some(apps) = self.apps.clone() else {
+            self.fail(ui, "应用索引不可用");
+            return;
+        };
+        self.apps_refreshing.set(true);
+        self.apps_refresh_status.borrow_mut().clear();
+        self.apps_refresh_error.set(false);
+        self.push_apps_refresh(ui);
+        let store = self.store.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lanwork-apps-refresh".to_owned())
+            .spawn(move || {
+                let result = apps.refresh_apps_report();
+                if let Err(err) = slint::invoke_from_event_loop(move || {
+                    with_settings(move |page, ui| page.finish_apps_refresh(ui, result));
+                }) {
+                    store.log_warn(&format!("设置页刷新应用结果没有交回界面：{err}"));
+                }
+            });
+        if let Err(err) = spawned {
+            self.apps_refreshing.set(false);
+            self.store
+                .log_warn(&format!("设置页：刷新应用没有启动：{err}"));
+            *self.apps_refresh_status.borrow_mut() = "刷新没有启动".to_owned();
+            self.apps_refresh_error.set(true);
+            self.push_apps_refresh(ui);
+            self.fail(ui, "刷新没有启动");
+        }
+    }
+
+    fn finish_apps_refresh(&mut self, ui: &Panel, result: Result<RefreshReport, String>) {
+        self.apps_refreshing.set(false);
+        match &result {
+            Ok(report) => {
+                for err in &report.errors {
+                    self.store.log_warn(&format!(
+                        "设置页刷新应用：{}失败：{}",
+                        err.source.display_name(),
+                        err.message
+                    ));
+                }
+                if let Some(cache_error) = &report.cache_error {
+                    self.store
+                        .log_warn(&format!("设置页刷新应用：缓存未保存：{cache_error}"));
+                }
+            }
+            Err(message) => {
+                self.store
+                    .log_warn(&format!("设置页刷新应用失败：{message}"));
+            }
+        }
+        let feedback = format_refresh_feedback(&result);
+        *self.apps_refresh_status.borrow_mut() = feedback.status.clone();
+        self.apps_refresh_error.set(feedback.is_error);
+        crate::searchbar::requery();
+        crate::appwall::reload();
+        if feedback.is_error {
+            self.fail(ui, &feedback.status);
+        } else {
+            ui.set_error(self.hotkey_error().unwrap_or_default().into());
+        }
+        self.push_hidden(ui);
+        self.push_apps_refresh(ui);
     }
 
     /// 外部 AI 的开关、端点、刚发出的 token 和客户端列表。token 原文只在这里交给界面。

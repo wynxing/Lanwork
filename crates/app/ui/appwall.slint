@@ -28,6 +28,7 @@ export component AppWall inherits Window {
     in property <length> cell-height: 104px;
     in property <string> notice;
     in property <bool> notice-critical: true;
+    in property <bool> refreshing: false;
     in property <[BarMenuItem]> menu-items;
     in property <bool> removal-open: false;
     in property <bool> removal-checklist: false;
@@ -51,11 +52,40 @@ export component AppWall inherits Window {
     callback menu-activate(int);
     callback menu-shortcut(int);
     callback view-changed(length, length);
+    callback refresh-requested();
 
     in-out property <string> text <=> filter.text;
 
     property <length> filter-band: 84px;
-    property <length> filter-width: min(560px, root.width - 96px);
+    property <length> refresh-hit: 40px;
+    property <length> refresh-gap: 8px;
+    property <length> filter-width: min(560px, max(160px, root.width - 96px - refresh-hit - refresh-gap));
+    property <length> bar-x: (root.width - (filter-width + refresh-gap + refresh-hit)) / 2;
+    out property <length> refresh-hit-x: bar-x + filter-width + refresh-gap;
+    out property <length> refresh-hit-y: 24px;
+    out property <length> refresh-hit-w: refresh-hit;
+    out property <length> refresh-hit-h: refresh-hit;
+    out property <length> refresh-icon-size: 18px;
+    out property <length> refresh-icon-x: refresh-hit-x + (refresh-hit - refresh-icon-size) / 2;
+    out property <length> refresh-icon-y: refresh-hit-y + (refresh-hit - refresh-icon-size) / 2;
+    out property <duration> refresh-tip-delay: 400ms;
+    property <bool> refresh-tip-wait: false;
+    property <bool> refresh-tip-on: false;
+    property <bool> refresh-hovered: false;
+    property <bool> refresh-focused: false;
+    out property <string> shown-refresh-name: refresh-tip-on ? (refreshing ? "正在刷新" : "刷新应用") : "";
+    out property <length> refresh-tip-gap: 8px;
+    property <length> refresh-tip-natural-w: refresh-tip-label.preferred-width + 16px;
+    property <length> refresh-tip-natural-h: refresh-tip-label.preferred-height + 10px;
+    out property <length> refresh-tip-w: min(refresh-tip-natural-w, max(0px, root.width));
+    out property <length> refresh-tip-h: min(refresh-tip-natural-h, max(0px, root.height));
+    property <length> refresh-tip-right-x: refresh-hit-x + refresh-hit + refresh-tip-gap;
+    property <length> refresh-tip-anchor-x: refresh-tip-right-x + refresh-tip-w <= root.width
+        ? refresh-tip-right-x
+        : refresh-hit-x - refresh-tip-gap - refresh-tip-w;
+    property <length> refresh-tip-anchor-y: refresh-hit-y + (refresh-hit - refresh-tip-h) / 2;
+    out property <length> refresh-tip-x: refresh-tip-on ? min(max(0px, refresh-tip-anchor-x), max(0px, root.width - refresh-tip-w)) : 0px;
+    out property <length> refresh-tip-y: refresh-tip-on ? min(max(0px, refresh-tip-anchor-y), max(0px, root.height - refresh-tip-h)) : 0px;
     property <bool> has-notice: notice != "";
     property <length> grid-y: filter-band + (has-notice ? 28px : 0px);
     property <length> menu-width: 272px;
@@ -85,6 +115,37 @@ export component AppWall inherits Window {
         menu-hover = -1;
     }
 
+    changed refresh-hovered => {
+        if root.refresh-hovered {
+            if root.refresh-tip-on {
+                root.refresh-tip-wait = false;
+            } else if !root.refresh-tip-wait {
+                root.refresh-tip-wait = true;
+            }
+        } else {
+            root.refresh-tip-wait = false;
+            root.refresh-tip-on = root.refresh-focused;
+        }
+    }
+
+    changed refresh-focused => {
+        if !root.refresh-hovered {
+            root.refresh-tip-wait = false;
+            root.refresh-tip-on = root.refresh-focused;
+        }
+    }
+
+    Timer {
+        interval: root.refresh-tip-delay;
+        running: root.refresh-tip-wait;
+        triggered => {
+            if root.refresh-hovered {
+                root.refresh-tip-on = true;
+            }
+            root.refresh-tip-wait = false;
+        }
+    }
+
     public function focus-filter() {
         filter.focus();
     }
@@ -108,7 +169,7 @@ export component AppWall inherits Window {
     }
 
     filter-field := Rectangle {
-        x: (parent.width - filter-width) / 2;
+        x: root.bar-x;
         y: 24px;
         width: filter-width;
         height: 40px;
@@ -174,6 +235,12 @@ export component AppWall inherits Window {
                     root.menu-shortcut(round(event.text.to-float()));
                     return accept;
                 }
+                if event.text == Key.F5 {
+                    if !root.refreshing {
+                        root.refresh-requested();
+                    }
+                    return accept;
+                }
                 if event.text == Key.Return {
                     return accept;
                 }
@@ -186,10 +253,78 @@ export component AppWall inherits Window {
         }
     }
 
+    refresh-btn := FocusScope {
+        x: root.refresh-hit-x;
+        y: root.refresh-hit-y;
+        width: root.refresh-hit-w;
+        height: root.refresh-hit-h;
+        enabled: !root.removal-open;
+
+        changed has-focus => {
+            root.refresh-focused = self.has-focus;
+        }
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.menu-open {
+                    root.menu-open = false;
+                    return accept;
+                }
+                root.escape();
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " || event.text == Key.F5 {
+                if !root.refreshing {
+                    root.refresh-requested();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 8px;
+            border-width: root.refresh-focused && !refresh-touch.has-hover ? 1px : 1px;
+            border-color: root.refresh-focused && !refresh-touch.has-hover ? accent : divider;
+            background: root.refreshing ? field : refresh-touch.has-hover ? selection-fill : field;
+        }
+
+        Path {
+            x: (parent.width - root.refresh-icon-size) / 2;
+            y: (parent.height - root.refresh-icon-size) / 2;
+            width: root.refresh-icon-size;
+            height: root.refresh-icon-size;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            fill: transparent;
+            stroke: root.refreshing ? ink-tertiary : refresh-touch.has-hover || root.refresh-focused ? accent : ink-secondary;
+            stroke-width: 1.5px;
+            commands: "M13.5 8a5.5 5.5 0 1 1-1.6-3.9 M13.5 2.5v3h-3";
+        }
+
+        refresh-touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "刷新应用";
+            enabled: !root.refreshing && !root.removal-open;
+
+            changed has-hover => {
+                root.refresh-hovered = self.has-hover;
+            }
+
+            clicked => {
+                if !root.refreshing {
+                    root.refresh-requested();
+                }
+            }
+        }
+    }
+
     if has-notice: Text {
         x: filter-field.x;
         y: 68px;
-        width: filter-width;
+        width: filter-width + refresh-gap + refresh-hit;
         height: 24px;
         text: notice;
         color: notice-critical ? critical : ink-secondary;
@@ -368,6 +503,27 @@ export component AppWall inherits Window {
                     root.menu-open = false;
                 }
             }
+        }
+    }
+
+    refresh-tip := Rectangle {
+        visible: root.refresh-tip-on;
+        x: root.refresh-tip-x;
+        y: root.refresh-tip-y;
+        width: root.refresh-tip-w;
+        height: root.refresh-tip-h;
+        border-radius: 6px;
+        background: field;
+        border-width: 1px;
+        border-color: divider;
+        clip: true;
+
+        refresh-tip-label := Text {
+            x: 8px;
+            y: (parent.height - self.preferred-height) / 2;
+            text: root.refreshing ? "正在刷新" : "刷新应用";
+            color: ink;
+            font-size: 12px;
         }
     }
 

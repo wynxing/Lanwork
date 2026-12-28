@@ -1,19 +1,24 @@
-//! `ReadDirectoryChangesW` 监视开始菜单目录。多次变化合并成一次回调。
+//! 监视开始菜单目录、商店包/执行别名顶层目录，以及商店包/App Paths/卸载登记注册表键。
+//! 多次变化在安静时间后合并成一次回调，触发系统来源重建。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_INCOMPLETE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_INCOMPLETE, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, ReadDirectoryChangesW,
+    FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_NAME, RegCloseKey,
+    RegNotifyChangeKeyValue, RegOpenKeyExW,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -28,6 +33,49 @@ struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}
 
 const CAP: Duration = Duration::from_secs(2);
+/// `WaitForMultipleObjects` 最多等待 64 个句柄（含 1 个停止事件）。
+const MAX_WATCH_HANDLES: usize = 63;
+
+/// 安装/卸载桌面应用与商店应用时会发生子键增删的注册表路径。
+/// 全部使用非递归 `REG_NOTIFY_CHANGE_NAME`，避免应用运行期写设置导致频繁误触发。
+const REGISTRY_WATCH_KEYS: &[(HKEY, &str)] = &[
+    (
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    ),
+    (
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Families",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications",
+    ),
+    (
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+    ),
+    (
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+];
 
 pub(crate) struct WatchHandle {
     stop: SendHandle,
@@ -55,7 +103,9 @@ impl Drop for WatchHandle {
 }
 
 pub(crate) fn spawn(
-    directories: Vec<std::path::PathBuf>,
+    directories: Vec<PathBuf>,
+    shallow_directories: Vec<PathBuf>,
+    system_registry: bool,
     debounce: Duration,
     on_change: impl Fn() + Send + 'static,
 ) -> Result<WatchHandle, String> {
@@ -65,7 +115,16 @@ pub(crate) fn spawn(
     let stop_for_thread = stop;
     let thread = std::thread::Builder::new()
         .name("lanwork-apps-watch".to_owned())
-        .spawn(move || watch_loop(stop_for_thread, directories, debounce, on_change))
+        .spawn(move || {
+            watch_loop(
+                stop_for_thread,
+                directories,
+                shallow_directories,
+                system_registry,
+                debounce,
+                on_change,
+            )
+        })
         .map_err(|err| {
             unsafe {
                 let _ = CloseHandle(stop.0);
@@ -78,16 +137,60 @@ pub(crate) fn spawn(
     })
 }
 
+enum WatchSource {
+    Dir(OwnedWatch),
+    Reg(RegWatch),
+}
+
+impl WatchSource {
+    fn event(&self) -> HANDLE {
+        match self {
+            Self::Dir(watch) => watch.event.0,
+            Self::Reg(watch) => watch.event.0,
+        }
+    }
+
+    fn complete(&mut self) -> bool {
+        match self {
+            Self::Dir(watch) => watch.complete(),
+            Self::Reg(watch) => watch.complete(),
+        }
+    }
+}
+
 fn watch_loop(
     stop: SendHandle,
-    directories: Vec<std::path::PathBuf>,
+    directories: Vec<PathBuf>,
+    shallow_directories: Vec<PathBuf>,
+    system_registry: bool,
     debounce: Duration,
     on_change: impl Fn(),
 ) {
-    let mut watches = Vec::new();
+    let mut watches: Vec<WatchSource> = Vec::new();
     for dir in directories {
-        if let Some(watch) = DirWatch::open(&dir) {
-            watches.push(watch);
+        if watches.len() >= MAX_WATCH_HANDLES {
+            break;
+        }
+        if let Some(watch) = DirWatch::open(&dir, true) {
+            watches.push(WatchSource::Dir(watch));
+        }
+    }
+    for dir in shallow_directories {
+        if watches.len() >= MAX_WATCH_HANDLES {
+            break;
+        }
+        if let Some(watch) = DirWatch::open(&dir, false) {
+            watches.push(WatchSource::Dir(watch));
+        }
+    }
+    if system_registry {
+        for (hive, subkey) in REGISTRY_WATCH_KEYS {
+            if watches.len() >= MAX_WATCH_HANDLES {
+                break;
+            }
+            if let Some(watch) = RegWatch::open(*hive, subkey) {
+                watches.push(WatchSource::Reg(watch));
+            }
         }
     }
     if watches.is_empty() {
@@ -120,7 +223,7 @@ fn watch_loop(
         let mut handles = Vec::with_capacity(watches.len() + 1);
         handles.push(stop.0);
         for watch in &watches {
-            handles.push(watch.event.0);
+            handles.push(watch.event());
         }
         let status = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
         if status == WAIT_OBJECT_0 {
@@ -151,6 +254,68 @@ fn watch_loop(
             continue;
         }
         break;
+    }
+}
+
+struct RegWatch {
+    key: HKEY,
+    event: SendHandle,
+}
+
+impl RegWatch {
+    fn open(hive: HKEY, subkey: &str) -> Option<Self> {
+        let wide = comutil::wide_null(subkey);
+        let mut key = HKEY::default();
+        // SAFETY: subkey 以 0 结尾；只申请 KEY_NOTIFY，无权限或键不存在时跳过。
+        let status =
+            unsafe { RegOpenKeyExW(hive, comutil::pcwstr(&wide), None, KEY_NOTIFY, &mut key) };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+            Ok(event) => event,
+            Err(_) => {
+                unsafe {
+                    let _ = RegCloseKey(key);
+                }
+                return None;
+            }
+        };
+        let mut watch = Self {
+            key,
+            event: SendHandle(event),
+        };
+        if !watch.arm() {
+            return None;
+        }
+        Some(watch)
+    }
+
+    fn arm(&mut self) -> bool {
+        // SAFETY: key 与 event 在 RegWatch 存活期间有效；Drop 时关闭 key 会自动取消异步通知。
+        let status = unsafe {
+            RegNotifyChangeKeyValue(
+                self.key,
+                false,
+                REG_NOTIFY_CHANGE_NAME,
+                Some(self.event.0),
+                true,
+            )
+        };
+        status == ERROR_SUCCESS
+    }
+
+    fn complete(&mut self) -> bool {
+        self.arm()
+    }
+}
+
+impl Drop for RegWatch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.key);
+            let _ = CloseHandle(self.event.0);
+        }
     }
 }
 
@@ -195,10 +360,11 @@ struct DirWatch {
     buffer: Vec<u8>,
     overlapped: OVERLAPPED,
     armed: bool,
+    recursive: bool,
 }
 
 impl DirWatch {
-    fn open(dir: &Path) -> Option<OwnedWatch> {
+    fn open(dir: &Path, recursive: bool) -> Option<OwnedWatch> {
         let wide = comutil::wide_path(dir);
         let handle = unsafe {
             CreateFileW(
@@ -227,6 +393,7 @@ impl DirWatch {
             buffer: vec![0u8; 16 * 1024],
             overlapped: unsafe { std::mem::zeroed() },
             armed: false,
+            recursive,
         });
         if !watch.arm() {
             release_watch(watch, 0);
@@ -239,18 +406,22 @@ impl DirWatch {
         let event = self.event.0;
         self.overlapped = unsafe { std::mem::zeroed() };
         self.overlapped.hEvent = event;
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_LAST_WRITE
-            | FILE_NOTIFY_CHANGE_SIZE;
+        let filter: FILE_NOTIFY_CHANGE = if self.recursive {
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_SIZE
+        } else {
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
+        };
         // SAFETY: 缓冲区和 OVERLAPPED 在这个 Box 里。完成或泄漏之前不释放这份分配。
         let ok = unsafe {
             ReadDirectoryChangesW(
                 self.handle.0,
                 self.buffer.as_mut_ptr().cast(),
                 self.buffer.len() as u32,
-                true,
+                self.recursive,
                 filter,
                 None,
                 Some(&mut self.overlapped),
@@ -333,7 +504,7 @@ mod tests {
     #[test]
     fn incomplete_read_leaks_the_original_overlapped_before_close() {
         let temp = TempDir::new();
-        let mut owned = DirWatch::open(temp.path()).expect("watch");
+        let mut owned = DirWatch::open(temp.path(), true).expect("watch");
         let watch = owned.inner.take().expect("inner");
         let detached = detach_if_incomplete(watch);
         assert!(detached.is_err(), "刚挂上的读应该仍是 ERROR_IO_INCOMPLETE");

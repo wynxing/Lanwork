@@ -19,7 +19,10 @@ mod windows;
 
 pub use cache::{CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, CacheStatus};
 pub use catalog::{AppAlias, HiddenApp, UserCatalog, load_user_catalog, save_user_catalog};
-pub use index::{AppHit, AppIndex, IndexError, RefreshReport, WallEntry};
+pub use index::{
+    AppHit, AppIndex, AppRefreshHandle, IndexError, RefreshFeedback, RefreshReport, WallEntry,
+    format_refresh_feedback,
+};
 pub use model::{AppEntry, AppSource, LaunchTarget, SourceError, launch_key};
 pub use removal::{
     AfterUninstall, AppFootprint, Confidence, EMPTY_LEFTOVER_STATUS, Leftover, LeftoverKind,

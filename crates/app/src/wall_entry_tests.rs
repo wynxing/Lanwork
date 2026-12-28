@@ -245,6 +245,102 @@ fn wall_entry_is_a_stable_icon_and_the_name_is_a_tip() {
     assert!(!button.contains("text:"), "名称不写在按钮里");
 }
 
+#[test]
+fn wall_refresh_icon_stays_stable_shows_tip_and_triggers_refresh() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    window.set_size(slint::PhysicalSize::new(960, 600));
+    let _ = slint::platform::set_platform(Box::new(Headless(Rc::clone(&window))));
+    let ui = crate::AppWall::new().expect("app wall");
+    ui.window().set_size(slint::PhysicalSize::new(960, 600));
+    ui.show().expect("show");
+    slint::platform::update_timers_and_animations();
+
+    assert!(ui.get_refresh_hit_w() >= 40.0);
+    assert!(ui.get_refresh_hit_h() >= 40.0);
+    assert_eq!(ui.get_shown_refresh_name().as_str(), "");
+    let icon_pos = (
+        ui.get_refresh_icon_x(),
+        ui.get_refresh_icon_y(),
+        ui.get_refresh_icon_size(),
+    );
+    assert!((icon_pos.2 - 18.0).abs() < 0.5);
+
+    let refreshes = Rc::new(Cell::new(0));
+    {
+        let refreshes = Rc::clone(&refreshes);
+        ui.on_refresh_requested(move || refreshes.set(refreshes.get() + 1));
+    }
+
+    let cx = ui.get_refresh_hit_x() + ui.get_refresh_hit_w() / 2.0;
+    let cy = ui.get_refresh_hit_y() + ui.get_refresh_hit_h() / 2.0;
+    let position = slint::LogicalPosition::new(cx, cy);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert_eq!(refreshes.get(), 1, "点击刷新图标发出请求");
+
+    // 悬停 400ms 后显示提示，图标位置与大小不变。
+    slint::platform::update_timers_and_animations();
+    let delay = u64::try_from(ui.get_refresh_tip_delay().max(0)).unwrap_or(400);
+    std::thread::sleep(std::time::Duration::from_millis(delay + 80));
+    slint::platform::update_timers_and_animations();
+    assert_eq!(ui.get_shown_refresh_name().as_str(), "刷新应用");
+    assert!((ui.get_refresh_icon_x() - icon_pos.0).abs() < 0.5);
+    assert!((ui.get_refresh_icon_y() - icon_pos.1).abs() < 0.5);
+    assert!((ui.get_refresh_icon_size() - icon_pos.2).abs() < 0.5);
+    assert!(ui.get_refresh_tip_x() >= -0.5);
+    assert!(ui.get_refresh_tip_x() + ui.get_refresh_tip_w() <= 960.5);
+
+    // 刷新进行中不再重复发出请求。
+    ui.set_refreshing(true);
+    slint::platform::update_timers_and_animations();
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert_eq!(refreshes.get(), 1, "刷新进行中不重复触发");
+    assert_eq!(ui.get_shown_refresh_name().as_str(), "正在刷新");
+
+    // Tab 键盘焦点立即可见提示，且可访问名称仍在。
+    ui.set_refreshing(false);
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(10.0, 10.0),
+    });
+    ui.invoke_focus_filter();
+    slint::platform::update_timers_and_animations();
+    assert_eq!(ui.get_shown_refresh_name().as_str(), "");
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::F5.into(),
+    });
+    assert_eq!(refreshes.get(), 2, "过滤框按 F5 触发刷新");
+
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Tab.into(),
+    });
+    slint::platform::update_timers_and_animations();
+    assert_eq!(ui.get_shown_refresh_name().as_str(), "刷新应用");
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    assert_eq!(refreshes.get(), 3, "键盘焦点下空格触发刷新");
+
+    let source = include_str!("../ui/appwall.slint");
+    let button = source.split("refresh-touch := TouchArea").nth(1).unwrap();
+    let button = button.split("clicked =>").next().unwrap();
+    assert!(button.contains("accessible-label: \"刷新应用\""));
+    assert!(!button.contains("text:"));
+}
+
 fn paint(path: &str) {
     const WIDTH: usize = 680;
     const HEIGHT: usize = 56;
