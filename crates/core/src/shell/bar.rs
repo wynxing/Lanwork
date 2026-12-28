@@ -994,18 +994,28 @@ pub fn reselect(previous: Option<&UsageKey>, same_text: bool, rows: &[SearchRow]
         .unwrap_or(0)
 }
 
-/// 同一段输入的后续结果沿用 [`reselect`]。`path_prepended` 为真时，路径这一组刚接到最前面，选中新的第一条。
+/// 路径重查的等待视图没有可执行行。只跨同一输入的等待阶段保留键，
+/// 最终视图（包括空结果和错误）消费这个键，输入改变则直接丢弃。
 #[must_use]
 pub fn selection_after_refresh(
+    pending: &mut Option<UsageKey>,
     previous: Option<&UsageKey>,
     same_text: bool,
     rows: &[SearchRow],
-    path_prepended: bool,
+    path_pending: bool,
 ) -> usize {
-    if path_prepended {
+    if !same_text {
+        *pending = None;
         return 0;
     }
-    reselect(previous, same_text, rows)
+    if path_pending {
+        if let Some(key) = previous {
+            *pending = Some(key.clone());
+        }
+        return 0;
+    }
+    let saved = pending.take();
+    reselect(previous.or(saved.as_ref()), same_text, rows)
 }
 
 #[cfg(test)]
@@ -1854,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn file_merge_keeps_the_row_and_a_new_path_group_selects_the_first() {
+    fn file_merge_keeps_the_row_and_new_input_selects_the_first() {
         let web = SearchRow {
             group: SearchGroup::WebSearch,
             kind: None,
@@ -1869,15 +1879,67 @@ mod tests {
         let file = row("indexed");
         let with_file = vec![file, web.clone()];
         assert_eq!(
-            selection_after_refresh(Some(&UsageKey::WebSearch), true, &with_file, false),
+            selection_after_refresh(
+                &mut None,
+                Some(&UsageKey::WebSearch),
+                true,
+                &with_file,
+                false
+            ),
             1,
             "文件结果接在后面时，原来选中的网页搜索留在新位置"
         );
         let with_path = vec![row("a-dir"), web];
         assert_eq!(
-            selection_after_refresh(Some(&UsageKey::WebSearch), true, &with_path, true),
+            selection_after_refresh(
+                &mut None,
+                Some(&UsageKey::WebSearch),
+                false,
+                &with_path,
+                false
+            ),
             0,
-            "路径这一组新接到最前面时选中第一条"
+            "输入改变时选中第一条"
+        );
+    }
+
+    #[test]
+    fn path_refresh_preserves_target_through_empty_views_and_never_reuses_a_stale_key() {
+        let mut saved = None;
+        let original = [row("alpha.txt"), row("beta.txt")];
+        let beta = &original[1].usage;
+        let reordered = [row("a.txt"), row("alpha.txt"), row("beta.txt")];
+        for _ in 0..2 {
+            assert_eq!(
+                selection_after_refresh(&mut saved, Some(beta), true, &[], true),
+                0
+            );
+            assert_eq!(
+                selection_after_refresh(&mut saved, None, true, &[], true),
+                0
+            );
+            assert_eq!(saved.as_ref(), Some(beta));
+            let selected = selection_after_refresh(&mut saved, None, true, &reordered, false);
+            assert_eq!(selected, 2);
+            assert_eq!(
+                row_action(&reordered[selected].detail, EnterChord::Plain),
+                Some(RowAction::Shell(path_target("beta.txt")))
+            );
+            assert!(saved.is_none());
+        }
+        for final_rows in [&original[..1], &[][..]] {
+            let _ = selection_after_refresh(&mut saved, Some(beta), true, &[], true);
+            assert_eq!(
+                selection_after_refresh(&mut saved, None, true, final_rows, false),
+                0
+            );
+            assert!(saved.is_none());
+        }
+        let _ = selection_after_refresh(&mut saved, Some(beta), true, &[], true);
+        let _ = selection_after_refresh(&mut saved, None, false, &[], true);
+        assert_eq!(
+            selection_after_refresh(&mut saved, None, true, &original, false),
+            0
         );
     }
 

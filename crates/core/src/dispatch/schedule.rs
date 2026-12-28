@@ -1828,6 +1828,30 @@ mod tests {
             RowDetail::File { ref path } if path == r"C:\Work\a-file"
         ));
 
+        // 模拟加入收纳后对同一目录重新 submit。等待期间不允许打开旧行。
+        let mut saved = None;
+        let pending = dispatch.submit(Surface::SearchBar, &view.text).unwrap();
+        assert!(pending.path_pending && pending.rows.is_empty());
+        let waiting = crate::shell::selection_after_refresh(
+            &mut saved,
+            Some(&view.rows[1].usage),
+            pending.text == view.text,
+            &pending.rows,
+            pending.path_pending,
+        );
+        assert!(pending.rows.get(waiting).is_none());
+        assert!(dispatch.complete_path(dispatch.take_path_request().unwrap()));
+        let refreshed = dispatch.view();
+        let selected = crate::shell::selection_after_refresh(
+            &mut saved,
+            None,
+            refreshed.text == pending.text,
+            &refreshed.rows,
+            refreshed.path_pending,
+        );
+        assert_eq!(refreshed.rows[selected].usage, view.rows[1].usage);
+        assert_eq!(refreshed.rows[selected].label, "b-dir");
+
         dispatch.record_open(&UsageKey::File(r"C:\Work\aa.txt".to_owned()));
         assert_eq!(
             dispatch.usage_count(&UsageKey::File(r"C:\Work\aa.txt".to_owned())),

@@ -205,7 +205,7 @@ pub(crate) fn install(
         first_sequence: None,
         hover: HoverArm::new(),
         path_up: None,
-        path_count: 0,
+        pending_selection: None,
         path_pending: false,
         usage_save: slint::Timer::default(),
         app_plan: None,
@@ -351,8 +351,8 @@ struct Bar {
     hover: HoverArm,
     /// 本机路径时，Ctrl+Backspace 写回这一层。
     path_up: Option<String>,
-    /// 当前结果最前面有多少条本机路径行。用来判断这一组是不是这次新接上的。
-    path_count: usize,
+    /// 同一路径重读时只保留选择键，不保留可执行的旧结果。
+    pending_selection: Option<UsageKey>,
     /// 本机路径请求尚未返回。为真时不提前显示「没有结果」。
     path_pending: bool,
     usage_save: slint::Timer,
@@ -797,15 +797,18 @@ impl Bar {
         let same_text = self.phase == ViewPhase::Results
             && view.phase == ViewPhase::Results
             && view.text == self.view_text;
-        let previous = self.results.get(self.selected).map(|row| row.usage.clone());
+        let previous = self.results.get(self.selected).map(|row| &row.usage);
         let menu_usage = self
             .menu_row
             .and_then(|index| self.results.get(index))
             .map(|row| row.usage.clone());
-        // 同一段输入沿用已选中的那一条。路径这一组是这次新接到最前面时，改选第一条。
-        let path_prepended = self.path_count == 0 && view.path_count > 0;
-        self.selected =
-            selection_after_refresh(previous.as_ref(), same_text, &view.rows, path_prepended);
+        self.selected = selection_after_refresh(
+            &mut self.pending_selection,
+            previous,
+            same_text,
+            &view.rows,
+            view.path_pending,
+        );
         self.results = view.rows;
         self.phase = view.phase;
         self.view_text = view.text;
@@ -813,7 +816,6 @@ impl Bar {
         self.file = view.file;
         self.file_unavailable = view.file_unavailable;
         self.path_up = view.path_up;
-        self.path_count = view.path_count;
         self.path_pending = view.path_pending;
         // 在把新行交给界面之前记下光标。结果画出来时的那一次移动，位置没变就不改选中。
         self.rearm_hover();
