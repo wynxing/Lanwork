@@ -23,6 +23,9 @@ pub const OPEN_FILE_LABEL: &str = "打开这个文件";
 /// 时限内没有读完时，这一组只有这一行。
 pub const READ_TIMEOUT_LABEL: &str = "读取超时";
 
+/// 目录不存在、格式不完整或无法读取时，这一组只有这一行。
+pub const PATH_UNAVAILABLE_LABEL: &str = "目录不可用";
+
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const ENV_PASSES: usize = 8;
@@ -32,12 +35,14 @@ const ENV_PASSES: usize = 8;
 pub enum PathRead {
     /// 输入不是本机路径。
     NotPath,
-    /// 要列出的目录不存在，或打不开。没有路径行。
+    /// 要访问的目录不存在、格式不完整或打不开。
     Missing { up: Option<String> },
     /// 1.5 秒内没有读完。
     Timeout { up: Option<String> },
     /// 展开后的路径是文件。
     File { path: String, up: Option<String> },
+    /// 无末尾分隔符、且展开后指向已存在的文件夹。首条直接打开本体。
+    Folder { path: String, up: Option<String> },
     /// 展开后要列出的那一层。`entries` 已去掉隐藏项和系统项，条数可以超过 [`PATH_LIST_LIMIT`]。
     /// 过滤和排序之后再截到 200 条。
     Directory {
@@ -70,14 +75,53 @@ pub struct Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathRows {
     pub open_file: Option<String>,
+    pub open_folder: Option<String>,
     pub listed: Vec<Listed>,
     pub timeout: bool,
+    pub unavailable: bool,
     pub up: Option<String>,
 }
 
-/// 输入以盘符加冒号再加斜杠、`\\`、`~\`、`~/` 或 `%变量名%` 开头。
+/// 路径指向已存在文件夹且没有末尾分隔符时，首条显示的「打开 <文件夹名>」。
+#[must_use]
+pub fn open_folder_label(path: &str) -> String {
+    let trimmed = path.trim_end_matches('\\');
+    let name = if is_drive(trimmed) {
+        path
+    } else {
+        trimmed
+            .rsplit('\\')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or(path)
+    };
+    format!("打开 {name}")
+}
+
+/// 去掉首尾空白和成对的外层引号（`"` 或 `'`）。
+fn unwrap_local_path(input: &str) -> &str {
+    let trimmed = input.trim();
+    if trimmed.len() >= 2 {
+        if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+        {
+            return inner.trim();
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix('\'')
+            .and_then(|text| text.strip_suffix('\''))
+        {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+/// 去掉首尾空白和成对的外层引号后，以盘符加冒号再加斜杠、`\\`、`~\`、`~/` 或 `%变量名%` 开头。
 #[must_use]
 pub fn looks_like_local_path(input: &str) -> bool {
+    let input = unwrap_local_path(input);
     let bytes = input.as_bytes();
     if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -94,10 +138,11 @@ pub fn looks_like_local_path(input: &str) -> bool {
 
 /// 展开开头的 `~` 和全部 `%变量名%`，并把 `/` 收成 `\`。
 ///
-/// `lookup` 按变量名返回值；没有时保留 `%变量名%`。比较名字由调用方决定大小写。
+/// 会先去掉首尾空白和成对的外层引号。`lookup` 按变量名返回值；没有时保留 `%变量名%`。
+/// 比较名字由调用方决定大小写。
 #[must_use]
 pub fn expand_path(input: &str, lookup: impl Fn(&str) -> Option<String>, home: &str) -> String {
-    let mut text = input.to_owned();
+    let mut text = unwrap_local_path(input).to_owned();
     if let Some(rest) = strip_home_prefix(&text)
         && !home.is_empty()
     {
@@ -175,26 +220,42 @@ pub fn present(read: PathRead, frequency: impl Fn(&str, bool) -> u64) -> PathRow
     match read {
         PathRead::NotPath => PathRows {
             open_file: None,
+            open_folder: None,
             listed: Vec::new(),
             timeout: false,
+            unavailable: false,
             up: None,
         },
         PathRead::Missing { up } => PathRows {
             open_file: None,
+            open_folder: None,
             listed: Vec::new(),
             timeout: false,
+            unavailable: true,
             up,
         },
         PathRead::Timeout { up } => PathRows {
             open_file: None,
+            open_folder: None,
             listed: Vec::new(),
             timeout: true,
+            unavailable: false,
             up,
         },
         PathRead::File { path, up } => PathRows {
             open_file: Some(path),
+            open_folder: None,
             listed: Vec::new(),
             timeout: false,
+            unavailable: false,
+            up,
+        },
+        PathRead::Folder { path, up } => PathRows {
+            open_file: None,
+            open_folder: Some(path),
+            listed: Vec::new(),
+            timeout: false,
+            unavailable: false,
             up,
         },
         PathRead::Directory {
@@ -204,8 +265,10 @@ pub fn present(read: PathRead, frequency: impl Fn(&str, bool) -> u64) -> PathRow
             up,
         } => PathRows {
             open_file: None,
+            open_folder: None,
             listed: arrange(&dir, &entries, &filter, frequency),
             timeout: false,
+            unavailable: false,
             up,
         },
     }
@@ -217,11 +280,13 @@ pub fn load_system(input: &str) -> PathRead {
     if !looks_like_local_path(input) {
         return PathRead::NotPath;
     }
-    let expanded = expand_path(input, system_env, &user_profile());
+    let raw = unwrap_local_path(input);
+    let browse = raw.ends_with('\\') || raw.ends_with('/');
+    let expanded = expand_path(raw, system_env, &user_profile());
     let shaped = stat_path(&expanded);
     let up = timeout_up(&shaped);
     match run_bounded(PATH_LIST_TIMEOUT, move || {
-        load_within(&shaped, Instant::now() + PATH_LIST_TIMEOUT)
+        load_within(&shaped, browse, Instant::now() + PATH_LIST_TIMEOUT)
     }) {
         Ok(read) => read,
         Err(()) => PathRead::Timeout { up },
@@ -311,15 +376,45 @@ fn name_ord(left: &str, right: &str) -> Ordering {
         .then_with(|| left.cmp(right))
 }
 
-fn load_within(shaped: &str, deadline: Instant) -> PathRead {
+fn load_within(shaped: &str, browse: bool, deadline: Instant) -> PathRead {
+    load_within_with(
+        shaped,
+        browse,
+        deadline,
+        |path| metadata_kind(Path::new(path)),
+        |dir, limit| read_one_level(Path::new(dir), limit),
+    )
+}
+
+fn load_within_with(
+    shaped: &str,
+    browse: bool,
+    deadline: Instant,
+    mut probe_meta: impl FnMut(&str) -> Meta,
+    mut read_dir: impl FnMut(&str, Instant) -> Result<Vec<DirItem>, ReadFail>,
+) -> PathRead {
     if Instant::now() >= deadline {
         return PathRead::Timeout {
             up: timeout_up(shaped),
         };
     }
-    match metadata_kind(Path::new(shaped)) {
+    if is_incomplete_unc(shaped) {
+        return PathRead::Missing { up: None };
+    }
+    if browse {
+        return match probe_meta(shaped) {
+            Meta::Dir => read_listing_with(shaped, "", deadline, &mut read_dir),
+            Meta::File | Meta::Missing => PathRead::Missing {
+                up: parent_directory(shaped),
+            },
+        };
+    }
+    match probe_meta(shaped) {
         Meta::Dir => {
-            return read_listing(shaped, "", deadline);
+            return PathRead::Folder {
+                path: shaped.to_owned(),
+                up: parent_directory(shaped),
+            };
         }
         Meta::File => {
             return PathRead::File {
@@ -329,23 +424,37 @@ fn load_within(shaped: &str, deadline: Instant) -> PathRead {
         }
         Meta::Missing => {}
     }
+    if is_drive(shaped.trim_end_matches('\\'))
+        || is_unc_share_root(shaped)
+        || !shaped.contains('\\')
+    {
+        return PathRead::Missing { up: None };
+    }
     let (dir, filter) = split_dir_filter(shaped);
+    if is_incomplete_unc(&dir) {
+        return PathRead::Missing { up: None };
+    }
     if Instant::now() >= deadline {
         return PathRead::Timeout {
             up: parent_directory(&dir),
         };
     }
-    match metadata_kind(Path::new(&dir)) {
-        Meta::Dir => read_listing(&dir, &filter, deadline),
+    match probe_meta(&dir) {
+        Meta::Dir => read_listing_with(&dir, &filter, deadline, &mut read_dir),
         Meta::File | Meta::Missing => PathRead::Missing {
             up: parent_directory(&dir),
         },
     }
 }
 
-fn read_listing(dir: &str, filter: &str, deadline: Instant) -> PathRead {
+fn read_listing_with(
+    dir: &str,
+    filter: &str,
+    deadline: Instant,
+    read_dir: &mut impl FnMut(&str, Instant) -> Result<Vec<DirItem>, ReadFail>,
+) -> PathRead {
     let up = parent_directory(dir);
-    match read_one_level(Path::new(dir), deadline) {
+    match read_dir(dir, deadline) {
         Ok(entries) => PathRead::Directory {
             dir: dir.to_owned(),
             filter: filter.to_owned(),
@@ -445,12 +554,7 @@ fn run_bounded<T: Send + 'static>(
 }
 
 fn timeout_up(shaped: &str) -> Option<String> {
-    let (dir, filter) = split_dir_filter(shaped);
-    if filter.is_empty() {
-        parent_directory(shaped)
-    } else {
-        parent_directory(&dir)
-    }
+    parent_directory(shaped)
 }
 
 fn system_env(name: &str) -> Option<String> {
@@ -537,12 +641,13 @@ fn collapse_slashes(path: &str) -> String {
     let chars: Vec<char> = slashed.chars().collect();
     let mut out = String::with_capacity(chars.len());
     let mut index = 0;
+    let mut previous_slash = false;
     if chars.len() >= 2 && chars[0] == '\\' && chars[1] == '\\' {
         out.push('\\');
         out.push('\\');
         index = 2;
+        previous_slash = true;
     }
-    let mut previous_slash = false;
     while index < chars.len() {
         let ch = chars[index];
         if ch == '\\' {
@@ -617,6 +722,17 @@ fn is_unc_share_root(path: &str) -> bool {
     !server.is_empty() && share.is_some_and(|share| !share.is_empty()) && more.is_none()
 }
 
+fn is_incomplete_unc(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(r"\\") else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('\\');
+    let mut parts = rest.split('\\');
+    let server = parts.next().unwrap_or("");
+    let share = parts.next().unwrap_or("");
+    server.is_empty() || share.is_empty()
+}
+
 fn child_path(dir: &str, name: &str) -> String {
     if dir.ends_with('\\') {
         format!("{dir}{name}")
@@ -662,33 +778,50 @@ mod tests {
     }
 
     #[test]
-    fn path_detection_covers_drive_unc_home_env_and_plain_text() {
+    fn path_detection_covers_drive_unc_home_env_quotes_and_plain_text() {
         assert!(looks_like_local_path(r"C:\"));
         assert!(looks_like_local_path(r"d:/"));
         assert!(looks_like_local_path(r"C:\Users\Do"));
+        assert!(looks_like_local_path(r#""C:\tmp""#));
+        assert!(looks_like_local_path(r#""C:\tmp\""#));
+        assert!(looks_like_local_path(r#"  "C:\Program Files\App"  "#));
+        assert!(looks_like_local_path(r"'C:\tmp'"));
+        assert!(looks_like_local_path(r" C:\tmp "));
         assert!(looks_like_local_path(r"\\server\share"));
+        assert!(looks_like_local_path(r#""\\server\share\docs""#));
         assert!(looks_like_local_path(r"\\"));
         assert!(looks_like_local_path(r"~\"));
         assert!(looks_like_local_path("~/Documents"));
+        assert!(looks_like_local_path(r#""~/Documents""#));
         assert!(looks_like_local_path(r"%APPDATA%"));
+        assert!(looks_like_local_path(r#""%APPDATA%\Microsoft""#));
         assert!(looks_like_local_path(r"%APPDATA%\Microsoft"));
         assert!(looks_like_local_path("%ProgramFiles(x86)%"));
         assert!(!looks_like_local_path("a:b"));
+        assert!(!looks_like_local_path(r#""a:b""#));
         assert!(!looks_like_local_path("C:"));
+        assert!(!looks_like_local_path(r#""C:""#));
         assert!(!looks_like_local_path("C:foo"));
         assert!(!looks_like_local_path("~"));
         assert!(!looks_like_local_path("~Documents"));
         assert!(!looks_like_local_path("%APPDATA"));
         assert!(!looks_like_local_path("%%"));
         assert!(!looks_like_local_path("readme"));
-        assert!(!looks_like_local_path(r" C:\"));
+        assert!(!looks_like_local_path(r#""""#));
         assert_eq!(load_system("a:b"), PathRead::NotPath);
         assert_eq!(load_system("C:"), PathRead::NotPath);
     }
 
     #[test]
-    fn expansion_covers_home_every_variable_and_unknown_names() {
+    fn expansion_covers_quotes_home_every_variable_and_unknown_names() {
         let home = r"C:\Users\me";
+        assert_eq!(expand_path(r#""C:\tmp""#, env, home), r"C:\tmp");
+        assert_eq!(expand_path(r#""C:\tmp\""#, env, home), r"C:\tmp\");
+        assert_eq!(
+            expand_path(r#"  "C:/tmp/a.txt"  "#, env, home),
+            r"C:\tmp\a.txt"
+        );
+        assert_eq!(expand_path(r"'C:\tmp'", env, home), r"C:\tmp");
         assert_eq!(
             expand_path(r"%APPDATA%\Lanwork", env, home),
             r"C:\Users\me\AppData\Roaming\Lanwork"
@@ -708,6 +841,10 @@ mod tests {
         assert_eq!(expand_path("d:/项目", env, home), r"d:\项目");
         assert_eq!(
             expand_path(r"\\server\share\a", env, home),
+            r"\\server\share\a"
+        );
+        assert_eq!(
+            expand_path(r"\\\server\\share//a", env, home),
             r"\\server\share\a"
         );
         assert!(!attributes_are_hidden_or_system(0));
@@ -818,9 +955,209 @@ mod tests {
             folder_tab_target(r"C:\Work", Some(r"C:\Work\a-dir")).as_deref(),
             Some(r"C:\Work\a-dir\")
         );
+        assert_eq!(
+            folder_tab_target(r"C:\tmp", Some(r"C:\tmp")).as_deref(),
+            Some(r"C:\tmp\")
+        );
+        assert_eq!(
+            folder_tab_target(r#""C:\tmp""#, Some(r"C:\tmp")).as_deref(),
+            Some(r"C:\tmp\")
+        );
+        assert_eq!(
+            folder_tab_target(r"\\server\share", Some(r"\\server\share")).as_deref(),
+            Some(r"\\server\share\")
+        );
         assert_eq!(folder_tab_target("notes", Some(r"C:\Work\a-dir")), None);
         assert_eq!(folder_tab_target("a:b", Some(r"C:\a")), None);
         assert_eq!(folder_tab_target(r"C:\Work", None), None);
+    }
+
+    #[test]
+    fn folder_open_intent_is_separated_from_browse_intent() {
+        let probe = |path: &str| match path {
+            r"C:\"
+            | r"C:\tmp"
+            | r"C:\tmp\sessions"
+            | r"C:\empty"
+            | r"C:\locked"
+            | r"\\server\share"
+            | r"\\server\share\sub" => Meta::Dir,
+            r"C:\tmp\note.txt" => Meta::File,
+            _ => Meta::Missing,
+        };
+        let list = |dir: &str, _deadline: Instant| match dir {
+            r"C:\" => Ok(vec![item("tmp", true), item("empty", true)]),
+            r"C:\tmp" => Ok(vec![
+                item("sessions", true),
+                item("setup.exe", false),
+                item("note.txt", false),
+            ]),
+            r"C:\empty" => Ok(Vec::new()),
+            r"C:\locked" => Err(ReadFail::Unavailable),
+            r"\\server\share" => Ok(vec![item("sub", true)]),
+            r"\\server\share\sub" => Ok(vec![item("doc.txt", false)]),
+            _ => Err(ReadFail::Unavailable),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let direct = load_within_with(r"C:\tmp", false, deadline, probe, list);
+        assert_eq!(
+            direct,
+            PathRead::Folder {
+                path: r"C:\tmp".to_owned(),
+                up: Some(r"C:\".to_owned()),
+            }
+        );
+        let direct_rows = present(direct, |_, _| 0);
+        assert_eq!(direct_rows.open_folder.as_deref(), Some(r"C:\tmp"));
+        assert!(direct_rows.listed.is_empty());
+        assert!(!direct_rows.unavailable && !direct_rows.timeout);
+        assert_eq!(open_folder_label(r"C:\tmp"), "打开 tmp");
+        assert_eq!(open_folder_label(r"\\server\share"), "打开 share");
+        assert_eq!(open_folder_label(r"C:\"), r"打开 C:\");
+
+        let empty_direct = load_within_with(r"C:\empty", false, deadline, probe, list);
+        assert_eq!(
+            empty_direct,
+            PathRead::Folder {
+                path: r"C:\empty".to_owned(),
+                up: Some(r"C:\".to_owned()),
+            }
+        );
+        let empty_browse = load_within_with(r"C:\empty", true, deadline, probe, list);
+        let empty_rows = present(empty_browse, |_, _| 0);
+        assert!(empty_rows.listed.is_empty());
+        assert!(!empty_rows.unavailable && !empty_rows.timeout);
+
+        let browse = load_within_with(r"C:\tmp", true, deadline, probe, list);
+        let browse_rows = present(browse, |_, _| 0);
+        assert!(browse_rows.open_folder.is_none());
+        assert_eq!(
+            names(&browse_rows.listed),
+            ["sessions", "note.txt", "setup.exe"]
+        );
+        assert_eq!(browse_rows.up.as_deref(), Some(r"C:\"));
+
+        let filtered = load_within_with(r"C:\tmp\se", false, deadline, probe, list);
+        let filtered_rows = present(filtered, |_, _| 0);
+        assert_eq!(names(&filtered_rows.listed), ["sessions", "setup.exe"]);
+        assert_eq!(filtered_rows.up.as_deref(), Some(r"C:\"));
+
+        let file = load_within_with(r"C:\tmp\note.txt", false, deadline, probe, list);
+        assert_eq!(
+            file,
+            PathRead::File {
+                path: r"C:\tmp\note.txt".to_owned(),
+                up: Some(r"C:\tmp\".to_owned()),
+            }
+        );
+
+        let file_with_slash = load_within_with(r"C:\tmp\note.txt", true, deadline, probe, list);
+        assert!(present(file_with_slash, |_, _| 0).unavailable);
+
+        let missing_browse = load_within_with(r"C:\nope", true, deadline, probe, list);
+        let missing_rows = present(missing_browse, |_, _| 0);
+        assert!(missing_rows.unavailable);
+        assert_eq!(missing_rows.up.as_deref(), Some(r"C:\"));
+
+        let locked = load_within_with(r"C:\locked", true, deadline, probe, list);
+        assert!(present(locked, |_, _| 0).unavailable);
+
+        let unc_root = load_within_with(r"\\server\share", false, deadline, probe, list);
+        assert_eq!(
+            unc_root,
+            PathRead::Folder {
+                path: r"\\server\share".to_owned(),
+                up: None,
+            }
+        );
+        let unc_browse = load_within_with(r"\\server\share", true, deadline, probe, list);
+        let unc_rows = present(unc_browse, |_, _| 0);
+        assert_eq!(names(&unc_rows.listed), ["sub"]);
+        assert_eq!(unc_rows.up, None);
+
+        let unc_incomplete = load_within_with(r"\\server", false, deadline, probe, list);
+        let unc_incomplete_rows = present(unc_incomplete, |_, _| 0);
+        assert!(unc_incomplete_rows.unavailable);
+        assert_eq!(unc_incomplete_rows.up, None);
+
+        let drive_root = load_within_with(r"C:\", true, deadline, probe, list);
+        let drive_rows = present(drive_root, |_, _| 0);
+        assert_eq!(names(&drive_rows.listed), ["empty", "tmp"]);
+        assert_eq!(drive_rows.up, None);
+
+        let unknown_env = load_within_with("%NOPE%", false, deadline, probe, list);
+        assert!(present(unknown_env, |_, _| 0).unavailable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_system_handles_real_windows_dirs_files_quotes_and_slashes() {
+        let root = std::env::temp_dir().join(format!("lanwork-208-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmp_dir = root.join("tmp");
+        let sessions = tmp_dir.join("sessions");
+        let deep = sessions.join("deep");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let file = tmp_dir.join("readme.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        let tmp_str = tmp_dir.to_string_lossy().to_string();
+        assert_eq!(
+            load_system(&tmp_str),
+            PathRead::Folder {
+                path: tmp_str.clone(),
+                up: parent_directory(&tmp_str),
+            }
+        );
+
+        let quoted = format!("\"{tmp_str}\"");
+        assert_eq!(
+            load_system(&quoted),
+            PathRead::Folder {
+                path: tmp_str.clone(),
+                up: parent_directory(&tmp_str),
+            }
+        );
+
+        let forward = tmp_str.replace('\\', "/");
+        assert_eq!(
+            load_system(&forward),
+            PathRead::Folder {
+                path: tmp_str.clone(),
+                up: parent_directory(&tmp_str),
+            }
+        );
+
+        let browse = present(load_system(&format!("{tmp_str}\\")), |_, _| 0);
+        assert_eq!(names(&browse.listed), ["sessions", "readme.txt"]);
+
+        let filtered = present(load_system(&format!("{tmp_str}\\se")), |_, _| 0);
+        assert_eq!(names(&filtered.listed), ["sessions"]);
+
+        let empty_str = empty.to_string_lossy().to_string();
+        assert_eq!(
+            load_system(&empty_str),
+            PathRead::Folder {
+                path: empty_str.clone(),
+                up: parent_directory(&empty_str),
+            }
+        );
+        let empty_browse = present(load_system(&format!("{empty_str}\\")), |_, _| 0);
+        assert!(empty_browse.listed.is_empty() && !empty_browse.unavailable);
+
+        let file_str = file.to_string_lossy().to_string();
+        assert_eq!(
+            load_system(&file_str),
+            PathRead::File {
+                path: file_str.clone(),
+                up: parent_directory(&file_str),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

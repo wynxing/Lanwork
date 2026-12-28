@@ -260,10 +260,20 @@ pub fn group_label(group: SearchGroup) -> &'static str {
     }
 }
 
-/// 没有壳层图标或网站图标时，是否画类型图形。收纳里的网页引用留空，不画地球。
+/// 这一条是不是仅展示状态的本机路径提示行（读取超时、目录不可用）。
+/// 这些行不显示类型、图标和 Alt+数字，也不响应 Enter、单击和右键菜单。
+#[must_use]
+pub fn is_path_feedback(detail: &RowDetail) -> bool {
+    matches!(detail, RowDetail::PathTimeout | RowDetail::PathUnavailable)
+}
+
+/// 没有壳层图标或网站图标时，是否画类型图形。收纳里的网页引用和路径状态行留空。
 #[must_use]
 pub fn draws_type_glyph(detail: &RowDetail) -> bool {
-    !matches!(detail, RowDetail::Web { .. } | RowDetail::PathTimeout)
+    !matches!(
+        detail,
+        RowDetail::Web { .. } | RowDetail::PathTimeout | RowDetail::PathUnavailable
+    )
 }
 
 /// 文件和文件夹在名称下方总是显示路径。收纳在名称下方总是显示所属分组。其它结果选中后才显示。
@@ -324,7 +334,7 @@ pub fn row_offsets(groups: &[SearchGroup]) -> (Vec<u32>, u32) {
     (offsets, y + LIST_PAD)
 }
 
-/// 结果区下方那一行。错误优先，其次「文件索引不可用」。没有任何结果并且文件阶段已经结束时是「没有结果」。
+/// 结果区下方那一行。错误优先，其次「文件索引不可用」。没有任何结果并且文件与路径阶段都已结束时是「没有结果」。
 #[must_use]
 pub fn status_line(
     error: Option<&str>,
@@ -332,6 +342,7 @@ pub fn status_line(
     rows: usize,
     file: FileProgress,
     file_unavailable: Option<&str>,
+    path_pending: bool,
 ) -> String {
     if let Some(error) = error {
         return error.to_owned();
@@ -342,7 +353,7 @@ pub fn status_line(
     if let Some(text) = file_unavailable {
         return text.to_owned();
     }
-    if rows == 0 && matches!(file, FileProgress::Settled | FileProgress::Idle) {
+    if rows == 0 && !path_pending && matches!(file, FileProgress::Settled | FileProgress::Idle) {
         return NO_RESULTS.to_owned();
     }
     String::new()
@@ -650,7 +661,8 @@ pub fn result_menu(detail: &RowDetail) -> Option<Vec<ResultMenuItem>> {
         RowDetail::Browser { .. }
         | RowDetail::Todo { .. }
         | RowDetail::WebSearch { .. }
-        | RowDetail::PathTimeout => None,
+        | RowDetail::PathTimeout
+        | RowDetail::PathUnavailable => None,
     }
 }
 
@@ -822,6 +834,20 @@ pub fn shortcut_rows(offsets: &[u32], scroll_top: f32, viewport: u32) -> std::op
         .take_while(|y| visible(**y))
         .count();
     start..start + count
+}
+
+/// 带行详情的快捷键区间。结果只包含路径状态提示行（读取超时、目录不可用）时不编号。
+#[must_use]
+pub fn shortcut_rows_for(
+    rows: &[SearchRow],
+    offsets: &[u32],
+    scroll_top: f32,
+    viewport: u32,
+) -> std::ops::Range<usize> {
+    if rows.is_empty() || rows.iter().all(|row| is_path_feedback(&row.detail)) {
+        return 0..0;
+    }
+    shortcut_rows(offsets, scroll_top, viewport)
 }
 
 /// Alt+数字对应的行号。`digit` 是 1 至 9；超出完整可见的行时没有动作。
@@ -1102,24 +1128,61 @@ mod tests {
 
     #[test]
     fn status_line_order() {
-        use FileProgress::{InFlight, Settled, Waiting};
+        use FileProgress::{Idle, InFlight, Settled, Waiting};
         assert_eq!(
-            status_line(Some("启动失败"), ViewPhase::Results, 3, Settled, Some("x")),
+            status_line(
+                Some("启动失败"),
+                ViewPhase::Results,
+                3,
+                Settled,
+                Some("x"),
+                false
+            ),
             "启动失败"
         );
         assert_eq!(
-            status_line(None, ViewPhase::Results, 3, Settled, Some("文件索引不可用")),
+            status_line(
+                None,
+                ViewPhase::Results,
+                3,
+                Settled,
+                Some("文件索引不可用"),
+                false
+            ),
             "文件索引不可用"
         );
         assert_eq!(
-            status_line(None, ViewPhase::Results, 0, Settled, None),
+            status_line(None, ViewPhase::Results, 0, Settled, None, false),
             NO_RESULTS
         );
-        assert_eq!(status_line(None, ViewPhase::Results, 0, Waiting, None), "");
-        assert_eq!(status_line(None, ViewPhase::Results, 0, InFlight, None), "");
-        assert_eq!(status_line(None, ViewPhase::Results, 2, Settled, None), "");
-        assert_eq!(status_line(None, ViewPhase::Capture, 0, Settled, None), "");
-        assert_eq!(status_line(None, ViewPhase::Empty, 0, Settled, None), "");
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Idle, None, false),
+            NO_RESULTS
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Idle, None, true),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, Waiting, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 0, InFlight, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Results, 2, Settled, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Capture, 0, Settled, None, false),
+            ""
+        );
+        assert_eq!(
+            status_line(None, ViewPhase::Empty, 0, Settled, None, false),
+            ""
+        );
     }
 
     fn app(target: LaunchTarget) -> RowDetail {
@@ -1981,6 +2044,50 @@ mod tests {
             .is_none()
         );
         assert!(result_menu(&RowDetail::PathTimeout).is_none());
+        assert!(result_menu(&RowDetail::PathUnavailable).is_none());
+        assert!(is_path_feedback(&RowDetail::PathTimeout));
+        assert!(is_path_feedback(&RowDetail::PathUnavailable));
+        assert!(!draws_type_glyph(&RowDetail::PathTimeout));
+        assert!(!draws_type_glyph(&RowDetail::PathUnavailable));
+        assert!(row_action(&RowDetail::PathTimeout, EnterChord::Plain).is_none());
+        assert!(row_action(&RowDetail::PathUnavailable, EnterChord::Plain).is_none());
+        assert!(row_action(&RowDetail::PathUnavailable, EnterChord::Ctrl).is_none());
+
+        let feedback_rows = vec![SearchRow {
+            group: SearchGroup::File,
+            kind: None,
+            usage: UsageKey::PathUnavailable,
+            label: "目录不可用".to_owned(),
+            location: String::new(),
+            icon: None,
+            detail: RowDetail::PathUnavailable,
+        }];
+        let (offsets, height) = row_offsets(&[SearchGroup::File]);
+        assert_eq!(
+            shortcut_rows_for(&feedback_rows, &offsets, 0.0, height),
+            0..0
+        );
+
+        let folder_rows = vec![SearchRow {
+            group: SearchGroup::Folder,
+            kind: None,
+            usage: UsageKey::Folder(r"C:\tmp".to_owned()),
+            label: "打开 tmp".to_owned(),
+            location: r"C:\tmp".to_owned(),
+            icon: None,
+            detail: RowDetail::Folder {
+                path: r"C:\tmp".to_owned(),
+            },
+        }];
+        let (folder_offsets, folder_height) = row_offsets(&[SearchGroup::Folder]);
+        assert_eq!(
+            shortcut_rows_for(&folder_rows, &folder_offsets, 0.0, folder_height),
+            0..1
+        );
+        assert_eq!(
+            row_action(&folder_rows[0].detail, EnterChord::Plain),
+            Some(RowAction::Shell(path_target(r"C:\tmp")))
+        );
     }
 
     #[test]

@@ -14,9 +14,10 @@ use crate::files::{
 };
 use crate::notes::NoteCommands;
 use crate::search::{
-    DISPLAY_LIMIT, FieldRole, Hit, HitKind, OPEN_FILE_LABEL, OPEN_WEBSITE_LABEL, PathRead,
-    READ_TIMEOUT_LABEL, RankedGroup, SearchGroup, WebSearchEngine, allocate_display,
-    classify_prefix, load_system, looks_like_local_path, open_website, present, rank_hits,
+    DISPLAY_LIMIT, FieldRole, Hit, HitKind, OPEN_FILE_LABEL, OPEN_WEBSITE_LABEL,
+    PATH_UNAVAILABLE_LABEL, PathRead, READ_TIMEOUT_LABEL, RankedGroup, SearchGroup,
+    WebSearchEngine, allocate_display, classify_prefix, load_system, looks_like_local_path,
+    open_folder_label, open_website, present, rank_hits,
 };
 use crate::shelves::{ShelfCommands, normalize_path, normalize_web_url};
 use crate::storage::{self, EntityKind, Error as StorageError, StartupError, Store};
@@ -240,7 +241,9 @@ struct SearchState {
     file_hits: Vec<FileHit>,
     file: FileSlot,
     unavailable: Option<&'static str>,
-    /// 本机路径这一组。接在其它分组前面，不占 20 条名额。
+    /// 明确本机路径模式。为真时不混入网页搜索、全盘文件索引或其他本地分组。
+    is_path: bool,
+    /// 本机路径这一组。
     path_rows: Vec<SearchRow>,
     /// Ctrl+Backspace 写回的上一层。
     path_up: Option<String>,
@@ -266,6 +269,13 @@ pub struct PathRequest {
     sequence: u64,
     generation: u64,
     text: String,
+}
+
+impl PathRequest {
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
 }
 
 /// 测试替换本机路径的读取。正式构建不设置，走 [`load_system`]。
@@ -790,15 +800,16 @@ impl Inner {
         let sequence = self.sequence;
         let generation = self.generation;
         let blank = is_blank(text);
+        let is_path = looks_like_local_path(text);
         self.mode = Mode::Search(SearchState {
             sequence,
             generation,
             text: text.to_owned(),
             start_ns: now,
-            local_ready: false,
+            local_ready: is_path,
             local_groups: Vec::new(),
             file_hits: Vec::new(),
-            file: if blank {
+            file: if blank || is_path {
                 FileSlot::Skipped
             } else {
                 FileSlot::Waiting {
@@ -806,9 +817,10 @@ impl Inner {
                 }
             },
             unavailable: None,
+            is_path,
             path_rows: Vec::new(),
             path_up: None,
-            path: if looks_like_local_path(text) {
+            path: if is_path {
                 PathSlot::Pending
             } else {
                 PathSlot::Idle
@@ -823,11 +835,15 @@ impl Inner {
             warmup: false,
             superseded: false,
         });
-        Begun::NeedApps(SearchPlan {
-            sequence,
-            generation,
-            text: text.to_owned(),
-        })
+        if is_path {
+            Begun::Ready(self.view())
+        } else {
+            Begun::NeedApps(SearchPlan {
+                sequence,
+                generation,
+                text: text.to_owned(),
+            })
+        }
     }
 
     fn invalidate(&mut self, mode: Mode) {
@@ -984,9 +1000,14 @@ impl Inner {
                     text: state.text.clone(),
                     rows,
                     file,
-                    file_unavailable: state.unavailable,
+                    file_unavailable: if state.is_path {
+                        None
+                    } else {
+                        state.unavailable
+                    },
                     path_up: state.path_up.clone(),
                     path_count: state.path_rows.len(),
+                    path_pending: matches!(state.path, PathSlot::Pending | PathSlot::InFlight),
                 }
             }
         }
@@ -1002,6 +1023,9 @@ impl Inner {
 }
 
 fn project(state: &SearchState, engine: WebSearchEngine) -> (Vec<SearchRow>, FileProgress) {
+    if state.is_path {
+        return (state.path_rows.clone(), FileProgress::Idle);
+    }
     let mut groups = state.local_groups.clone();
     let progress = match state.file {
         FileSlot::Waiting { .. } => FileProgress::Waiting,
@@ -1029,11 +1053,6 @@ fn project(state: &SearchState, engine: WebSearchEngine) -> (Vec<SearchRow>, Fil
         .map(|(_group, row)| row)
         .collect();
     rows = omit_shown_shelf_files(rows, &state.file_hits);
-    if !state.path_rows.is_empty() {
-        let mut combined = state.path_rows.clone();
-        combined.append(&mut rows);
-        rows = combined;
-    }
     if let Some(row) = web_search_row(&state.text, engine) {
         rows.push(row);
     }
@@ -1312,12 +1331,43 @@ fn path_rows(presented: &crate::search::PathRows) -> Vec<SearchRow> {
             detail: RowDetail::PathTimeout,
         }];
     }
+    if presented.unavailable {
+        return vec![SearchRow {
+            group: SearchGroup::File,
+            kind: None,
+            usage: UsageKey::PathUnavailable,
+            label: PATH_UNAVAILABLE_LABEL.to_owned(),
+            location: String::new(),
+            icon: None,
+            detail: RowDetail::PathUnavailable,
+        }];
+    }
     let mut rows = Vec::new();
+    if let Some(path) = &presented.open_folder {
+        rows.push(open_path_folder(path));
+    }
     if let Some(path) = &presented.open_file {
         rows.push(open_path_file(path));
     }
     rows.extend(presented.listed.iter().map(listed_row));
     rows
+}
+
+fn open_path_folder(path: &str) -> SearchRow {
+    SearchRow {
+        group: SearchGroup::Folder,
+        kind: None,
+        usage: UsageKey::Folder(path.to_owned()),
+        label: open_folder_label(path),
+        location: path.to_owned(),
+        icon: Some(super::model::IconKey {
+            path: path.to_owned(),
+            index: 0,
+        }),
+        detail: RowDetail::Folder {
+            path: path.to_owned(),
+        },
+    }
 }
 
 fn open_path_file(path: &str) -> SearchRow {
@@ -1598,6 +1648,20 @@ mod tests {
         reader.join().unwrap();
     }
 
+    struct UnavailableFiles;
+
+    impl FileLookup for UnavailableFiles {
+        fn query(&mut self, sequence: u64, _text: &str) -> FileQueryResult {
+            FileQueryResult {
+                sequence,
+                everything: EverythingStatus::NotRunning,
+                windows_search: WindowsSearchStatus::Unavailable,
+                source: FileSource::Unavailable,
+                hits: Vec::new(),
+            }
+        }
+    }
+
     struct FixedDir;
 
     impl PathLookup for FixedDir {
@@ -1608,16 +1672,47 @@ mod tests {
                 hidden: false,
                 system: false,
             };
-            if text == r"C:\Work\a" {
-                return PathRead::Directory {
+            match text {
+                r"C:\tmp" | r#""C:\tmp""# | "C:/tmp" => PathRead::Folder {
+                    path: r"C:\tmp".to_owned(),
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\tmp\" => PathRead::Directory {
+                    dir: r"C:\tmp".to_owned(),
+                    filter: String::new(),
+                    entries: vec![entry("sessions", true), entry("readme.txt", false)],
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\tmp\se" => PathRead::Directory {
+                    dir: r"C:\tmp".to_owned(),
+                    filter: "se".to_owned(),
+                    entries: vec![entry("sessions", true), entry("readme.txt", false)],
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\tmp\readme.txt" => PathRead::File {
+                    path: r"C:\tmp\readme.txt".to_owned(),
+                    up: Some(r"C:\tmp\".to_owned()),
+                },
+                r"C:\empty" => PathRead::Folder {
+                    path: r"C:\empty".to_owned(),
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\empty\" => PathRead::Directory {
+                    dir: r"C:\empty".to_owned(),
+                    filter: String::new(),
+                    entries: Vec::new(),
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\missing\" => PathRead::Missing {
+                    up: Some(r"C:\".to_owned()),
+                },
+                r"C:\Work\a" => PathRead::Directory {
                     dir: r"C:\Work".to_owned(),
                     filter: "a".to_owned(),
                     entries: vec![entry("ab.txt", false), entry("aa.txt", false)],
                     up: Some(r"C:\".to_owned()),
-                };
-            }
-            if text.starts_with(r"C:\Work") {
-                return PathRead::Directory {
+                },
+                r"C:\Work\" => PathRead::Directory {
                     dir: r"C:\Work".to_owned(),
                     filter: String::new(),
                     entries: vec![
@@ -1627,19 +1722,17 @@ mod tests {
                         entry("a-file", false),
                     ],
                     up: Some(r"C:\".to_owned()),
-                };
-            }
-            if text == r"C:\hang" {
-                return PathRead::Timeout {
+                },
+                r"C:\hang" => PathRead::Timeout {
                     up: Some(r"C:\".to_owned()),
-                };
+                },
+                _ => PathRead::NotPath,
             }
-            PathRead::NotPath
         }
     }
 
     #[test]
-    fn path_group_is_first_web_search_is_last_and_usage_reorders() {
+    fn explicit_path_direct_open_browse_filter_feedback_and_usage() {
         let temp = TempDir::new();
         let root = temp.path.clone();
         let store = Store::open(StorePaths {
@@ -1652,6 +1745,7 @@ mod tests {
         let todos = TodoCommands::open(store.clone());
         todos.boot().unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
+        notes.create(&input(r"C:\tmp 笔记")).unwrap();
         let dispatch = Dispatch::new(
             store,
             Services {
@@ -1661,7 +1755,7 @@ mod tests {
             },
             Sides {
                 apps: NoApps,
-                files: NoFiles,
+                files: OneIndexedFile,
                 clock: Clock,
                 icons: MissingIcons,
             },
@@ -1669,22 +1763,65 @@ mod tests {
         dispatch.build().unwrap();
         dispatch.set_path_source(Box::new(FixedDir));
 
-        let pending = dispatch.submit(Surface::SearchBar, r"C:\Work\").unwrap();
-        assert!(pending.rows.iter().all(|row| row.label != "a-dir"));
-        assert_eq!(
-            pending.rows.last().map(|row| row.group),
-            Some(crate::search::SearchGroup::WebSearch)
+        // 无尾斜杠的已存在文件夹：等待阶段不出现网页搜索、笔记或全盘命中。
+        let pending = dispatch.submit(Surface::SearchBar, r"C:\tmp").unwrap();
+        assert!(pending.rows.is_empty());
+        assert!(pending.path_pending);
+        assert_eq!(pending.file, FileProgress::Idle);
+        assert!(pending.file_unavailable.is_none());
+
+        let request = dispatch.take_path_request().expect("direct folder request");
+        assert!(dispatch.complete_path(request));
+        let direct = dispatch.view();
+        assert!(!direct.path_pending);
+        assert_eq!(direct.rows.len(), 1);
+        assert_eq!(direct.rows[0].label, "打开 tmp");
+        assert_eq!(direct.rows[0].location, r"C:\tmp");
+        assert_eq!(direct.rows[0].group, crate::search::SearchGroup::Folder);
+        assert_eq!(direct.path_up.as_deref(), Some(r"C:\"));
+        assert!(matches!(
+            direct.rows[0].detail,
+            RowDetail::Folder { ref path } if path == r"C:\tmp"
+        ));
+        assert!(
+            direct
+                .rows
+                .iter()
+                .all(|row| row.group != crate::search::SearchGroup::WebSearch)
         );
+
+        // 带引号与正斜杠同样直达本体。
+        for variant in [r#""C:\tmp""#, "C:/tmp"] {
+            dispatch.submit(Surface::SearchBar, variant).unwrap();
+            let req = dispatch.take_path_request().expect("variant request");
+            assert!(dispatch.complete_path(req));
+            let view = dispatch.view();
+            assert_eq!(view.rows.len(), 1);
+            assert_eq!(view.rows[0].label, "打开 tmp");
+            assert_eq!(view.rows[0].location, r"C:\tmp");
+        }
+
+        // 空目录：无尾斜杠直接打开本体，带尾斜杠列表为空且不混入网页搜索。
+        dispatch.submit(Surface::SearchBar, r"C:\empty").unwrap();
+        let req = dispatch.take_path_request().expect("empty direct");
+        assert!(dispatch.complete_path(req));
+        assert_eq!(dispatch.view().rows[0].label, "打开 empty");
+
+        dispatch.submit(Surface::SearchBar, r"C:\empty\").unwrap();
+        let req = dispatch.take_path_request().expect("empty browse");
+        assert!(dispatch.complete_path(req));
+        let empty_view = dispatch.view();
+        assert!(empty_view.rows.is_empty());
+        assert!(!empty_view.path_pending);
+
+        // 带尾斜杠只列直接子项，输入前缀只在这一层筛选。
+        dispatch.submit(Surface::SearchBar, r"C:\Work\").unwrap();
         let request = dispatch.take_path_request().expect("path request");
         assert!(dispatch.complete_path(request));
         let view = dispatch.view();
         let labels: Vec<_> = view.rows.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(&labels[..4], ["a-dir", "b-dir", "a-file", "b-file"]);
+        assert_eq!(labels, ["a-dir", "b-dir", "a-file", "b-file"]);
         assert_eq!(view.rows[0].group, crate::search::SearchGroup::Folder);
-        assert_eq!(
-            view.rows.last().unwrap().group,
-            crate::search::SearchGroup::WebSearch
-        );
         assert_eq!(view.path_up.as_deref(), Some(r"C:\"));
         assert!(matches!(
             view.rows[2].detail,
@@ -1700,34 +1837,55 @@ mod tests {
         let request = dispatch.take_path_request().expect("filtered");
         assert!(dispatch.complete_path(request));
         let filtered = dispatch.view();
-        let filtered_labels: Vec<_> = filtered
-            .rows
-            .iter()
-            .filter(|row| row.group != crate::search::SearchGroup::WebSearch)
-            .map(|row| row.label.as_str())
-            .collect();
+        let filtered_labels: Vec<_> = filtered.rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(filtered_labels, ["aa.txt", "ab.txt"]);
+
+        // 完整文件路径仍直接打开文件，不显示网页搜索。
+        dispatch
+            .submit(Surface::SearchBar, r"C:\tmp\readme.txt")
+            .unwrap();
+        let req = dispatch.take_path_request().expect("file path");
+        assert!(dispatch.complete_path(req));
+        let file_view = dispatch.view();
+        assert_eq!(file_view.rows.len(), 1);
+        assert_eq!(file_view.rows[0].label, "打开这个文件");
+        assert_eq!(file_view.rows[0].location, r"C:\tmp\readme.txt");
+        assert_eq!(file_view.path_up.as_deref(), Some(r"C:\tmp\"));
+
+        // 目录不可用和读取超时各有明确反馈行，不混入网页搜索，也不计使用次数。
+        dispatch.submit(Surface::SearchBar, r"C:\missing\").unwrap();
+        let req = dispatch.take_path_request().expect("missing");
+        assert!(dispatch.complete_path(req));
+        let missing = dispatch.view();
+        assert_eq!(missing.rows.len(), 1);
+        assert_eq!(missing.rows[0].label, "目录不可用");
+        assert!(matches!(missing.rows[0].detail, RowDetail::PathUnavailable));
+        assert_eq!(missing.rows[0].usage, UsageKey::PathUnavailable);
+        assert!(!dispatch.record_open(&UsageKey::PathUnavailable));
+        assert_eq!(dispatch.usage_count(&UsageKey::PathUnavailable), 0);
 
         dispatch.submit(Surface::SearchBar, r"C:\hang").unwrap();
         let request = dispatch.take_path_request().expect("timeout");
         assert!(dispatch.complete_path(request));
         let timed = dispatch.view();
+        assert_eq!(timed.rows.len(), 1);
         assert_eq!(timed.rows[0].label, "读取超时");
         assert!(matches!(timed.rows[0].detail, RowDetail::PathTimeout));
         assert_eq!(timed.rows[0].usage, UsageKey::PathTimeout);
         assert!(!dispatch.record_open(&UsageKey::PathTimeout));
         assert_eq!(dispatch.usage_count(&UsageKey::PathTimeout), 0);
-        assert_eq!(
-            timed.rows.last().unwrap().group,
-            crate::search::SearchGroup::WebSearch
-        );
 
-        dispatch.submit(Surface::SearchBar, "a:b").unwrap();
+        // 普通查询保持正常（不走路径请求，有网页搜索）。
+        let plain = dispatch.submit(Surface::SearchBar, "a:b").unwrap();
         assert!(dispatch.take_path_request().is_none());
+        assert_eq!(
+            plain.rows.last().map(|row| row.group),
+            Some(crate::search::SearchGroup::WebSearch)
+        );
     }
 
     #[test]
-    fn path_completion_keeps_a_file_hit_that_settles_afterward() {
+    fn explicit_path_ignores_file_index_in_early_late_and_unavailable_cases() {
         let now = Arc::new(AtomicU64::new(0));
         let temp = TempDir::new();
         let root = temp.path.clone();
@@ -1757,30 +1915,103 @@ mod tests {
         );
         dispatch.build().unwrap();
         dispatch.set_path_source(Box::new(FixedDir));
-        dispatch.submit(Surface::SearchBar, r"C:\Work\").unwrap();
-        let request = dispatch.take_path_request().expect("path request");
-        assert!(dispatch.complete_path(request));
-        let early = dispatch.view();
-        assert_eq!(early.file, FileProgress::Waiting);
-        assert!(early.rows.iter().any(|row| row.label == "a-dir"));
-        assert!(early.rows.iter().all(|row| row.label != "indexed.txt"));
-        assert!(early.path_count > 0);
 
+        // 1) 普通查询触发文件索引后，再切到显式路径，旧文件索引不会混入。
+        dispatch.submit(Surface::SearchBar, "tmp").unwrap();
         now.store(FILE_DELAY_NS, Ordering::Relaxed);
-        let settled = dispatch.poll().unwrap();
-        assert!(settled.sent);
-        assert_eq!(settled.view.file, FileProgress::Settled);
-        assert!(settled.view.rows.iter().any(|row| row.label == "a-dir"));
+        let settled_plain = dispatch.poll().unwrap();
+        assert!(settled_plain.sent && settled_plain.accepted);
         assert!(
-            settled
+            settled_plain
                 .view
                 .rows
                 .iter()
                 .any(|row| row.label == "indexed.txt")
         );
-        let posted = dispatch.view();
-        assert_eq!(posted.file, FileProgress::Settled);
-        assert!(posted.rows.iter().any(|row| row.label == "indexed.txt"));
-        assert!(posted.rows.iter().any(|row| row.label == "a-dir"));
+
+        // 2) 显式路径在 poll 之前和之后都不触发文件索引，也不混入全盘命中。
+        dispatch.submit(Surface::SearchBar, r"C:\tmp").unwrap();
+        now.store(FILE_DELAY_NS * 3, Ordering::Relaxed);
+        let before_path = dispatch.poll().unwrap();
+        assert!(!before_path.sent);
+        assert!(before_path.view.rows.is_empty());
+
+        let request = dispatch.take_path_request().expect("path request");
+        assert!(dispatch.complete_path(request));
+        now.store(FILE_DELAY_NS * 6, Ordering::Relaxed);
+        let after_path = dispatch.poll().unwrap();
+        assert!(!after_path.sent);
+        let final_view = dispatch.view();
+        assert_eq!(final_view.rows.len(), 1);
+        assert_eq!(final_view.rows[0].label, "打开 tmp");
+        assert!(
+            final_view.rows.iter().all(|row| row.label != "indexed.txt"
+                && row.group != crate::search::SearchGroup::WebSearch)
+        );
+
+        // 3) 乱序旧路径结果被新输入淘汰。
+        dispatch.submit(Surface::SearchBar, r"C:\tmp\").unwrap();
+        let stale_req = dispatch.take_path_request().expect("stale req");
+        dispatch.submit(Surface::SearchBar, r"C:\tmp\se").unwrap();
+        let fresh_req = dispatch.take_path_request().expect("fresh req");
+        assert!(dispatch.complete_path(fresh_req));
+        assert!(!dispatch.complete_path(stale_req));
+        let fresh_view = dispatch.view();
+        let labels: Vec<_> = fresh_view
+            .rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(labels, ["sessions"]);
+
+        // 4) 文件索引不可用时，显式路径依然可用且不报「文件索引不可用」，普通查询照常报告。
+        let temp2 = TempDir::new();
+        let root2 = temp2.path.clone();
+        let store2 = Store::open(StorePaths {
+            data_dir: root2.join("data"),
+            cache_dir: root2.join("cache"),
+            user_profile: root2.join("profile"),
+            local_app_data: root2.join("local"),
+        })
+        .unwrap();
+        let todos2 = TodoCommands::open(store2.clone());
+        todos2.boot().unwrap();
+        let notes2 = NoteCommands::open(store2.clone()).unwrap();
+        let now2 = Arc::new(AtomicU64::new(0));
+        let dispatch2 = Dispatch::new(
+            store2,
+            Services {
+                todos: todos2,
+                notes: notes2,
+                shelves: None,
+            },
+            Sides {
+                apps: NoApps,
+                files: UnavailableFiles,
+                clock: SharedClock(Arc::clone(&now2)),
+                icons: MissingIcons,
+            },
+        );
+        dispatch2.build().unwrap();
+        dispatch2.set_path_source(Box::new(FixedDir));
+
+        dispatch2.submit(Surface::SearchBar, r"C:\tmp").unwrap();
+        let req = dispatch2
+            .take_path_request()
+            .expect("path when unavailable");
+        assert!(dispatch2.complete_path(req));
+        let view2 = dispatch2.view();
+        assert_eq!(view2.rows.len(), 1);
+        assert_eq!(view2.rows[0].label, "打开 tmp");
+        assert!(view2.file_unavailable.is_none());
+
+        dispatch2.submit(Surface::SearchBar, "tmp").unwrap();
+        now2.store(FILE_DELAY_NS, Ordering::Relaxed);
+        let plain2 = dispatch2.poll().unwrap();
+        assert!(plain2.sent && plain2.accepted);
+        assert_eq!(
+            plain2.view.file_unavailable,
+            Some(crate::files::FILE_INDEX_UNAVAILABLE)
+        );
     }
 }
