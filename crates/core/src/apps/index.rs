@@ -1,13 +1,13 @@
-//! 先加载缓存，再在后台重建。目录变化只重建开始菜单来源。
+//! 先加载缓存，再在后台重建。目录和注册表变化触发系统来源重建。
 //!
-//! `refresh` 是进程内的整表重建。设置页里的手动刷新还没有界面。
+//! `refresh` 是整表重建，设置页和应用墙在后台线程调用，不阻塞界面。
 //! 便携应用、别名和隐藏来自调用方传入的用户目录，不从 Windows 枚举。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,44 @@ pub struct RefreshReport {
     pub elapsed: Duration,
 }
 
+/// 手动刷新后显示给用户的状态文字和是否出错。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshFeedback {
+    pub status: String,
+    pub is_error: bool,
+}
+
+#[must_use]
+pub fn format_refresh_feedback(result: &Result<RefreshReport, String>) -> RefreshFeedback {
+    match result {
+        Err(message) => RefreshFeedback {
+            status: format!("刷新失败：{message}"),
+            is_error: true,
+        },
+        Ok(report) if !report.errors.is_empty() => {
+            let mut names: Vec<&'static str> = Vec::new();
+            for error in &report.errors {
+                let name = error.source.display_name();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            RefreshFeedback {
+                status: format!("{}刷新失败，已保留上次结果", names.join("、")),
+                is_error: true,
+            }
+        }
+        Ok(report) if report.cache_error.is_some() => RefreshFeedback {
+            status: format!("已刷新 {} 个应用，缓存未保存", report.entry_count),
+            is_error: true,
+        },
+        Ok(report) => RefreshFeedback {
+            status: format!("已刷新 {} 个应用", report.entry_count),
+            is_error: false,
+        },
+    }
+}
+
 #[derive(Debug)]
 pub enum IndexError {
     WorkerStopped,
@@ -73,17 +111,29 @@ pub(crate) trait SourceEnumerator: Send {
     fn watch_directories(&self) -> Vec<PathBuf> {
         Vec::new()
     }
+    /// 非递归监视的目录，只关心顶层子目录或文件的增删（例如商店包目录、执行别名目录）。
+    fn watch_shallow_directories(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// 是否监视系统注册表里的商店包、App Paths 与卸载登记变化。测试替身默认关闭。
+    fn watch_system_registry(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RebuildKind {
     All,
+    System,
     StartMenu,
     User,
 }
 
+// 同一批请求共享发布结果。后续自动刷新不能覆盖已完成请求的回执。
+type Ticket = Arc<OnceLock<RefreshReport>>;
+
 struct Msg {
-    ticket: u64,
+    ticket: Option<Ticket>,
     kind: RebuildKind,
     shutdown: bool,
 }
@@ -94,10 +144,11 @@ struct Published {
 }
 
 struct Gate {
-    done_ticket: u64,
+    latest: Ticket,
     stopped: bool,
-    report: RefreshReport,
 }
+
+type PublishedCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct Shared {
     published: RwLock<Published>,
@@ -105,12 +156,34 @@ struct Shared {
     gate: Mutex<Gate>,
     cv: Condvar,
     cache_path: PathBuf,
+    revision: AtomicU64,
+    on_published: Mutex<Option<PublishedCallback>>,
+}
+
+/// 可跨线程持有的刷新句柄。等待枚举完成时不占用外部应用查询锁，避免阻塞搜索条和应用墙。
+#[derive(Clone)]
+pub struct AppRefreshHandle {
+    shared: Arc<Shared>,
+    tx: Sender<Msg>,
+}
+
+impl AppRefreshHandle {
+    /// 只重建开始菜单来源，并等到这次重建结束。
+    pub fn refresh_start_menu(&self) -> Result<RefreshReport, IndexError> {
+        let ticket = submit_rebuild(&self.tx, &self.shared, RebuildKind::StartMenu)?;
+        wait_ticket(&self.shared, ticket, Duration::from_secs(30))
+    }
+
+    /// 重新枚举全部来源并替换缓存。
+    pub fn refresh(&self) -> Result<RefreshReport, IndexError> {
+        let ticket = submit_rebuild(&self.tx, &self.shared, RebuildKind::All)?;
+        wait_ticket(&self.shared, ticket, Duration::from_secs(180))
+    }
 }
 
 pub struct AppIndex {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
-    submitted: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     cache_status: CacheStatus,
 }
@@ -199,9 +272,10 @@ impl AppIndex {
         out
     }
 
-    /// 应用墙上的条目。只保留开始菜单来源里未隐藏的应用。
+    /// 应用墙上的条目。保留面向用户的可启动来源（开始菜单、商店应用、便携应用）里未隐藏的应用，
+    /// 不把 PATH 命令或只来自注册表 App Paths 的条目铺满墙。
     /// 空过滤按名称不区分大小写排列。
-    /// 有过滤时走 [`Self::query`]，再只留开始菜单来源；命中类型靠前，同一种再按名称。
+    /// 有过滤时走 [`Self::query`]，再只留面向用户的来源；命中类型靠前，同一种再按名称。
     /// 别名命中时显示名仍是索引里的名称。
     #[must_use]
     pub fn wall(&self, filter: &str) -> Vec<WallEntry> {
@@ -224,7 +298,7 @@ impl AppIndex {
                 .collect();
         }
         let mut hits = self.query(filter);
-        hits.retain(|hit| hit.entry.source == AppSource::StartMenu);
+        hits.retain(|hit| hit.entry.source.is_wall_source());
         hits.sort_by(|left, right| {
             hit_kind_rank(left.kind)
                 .cmp(&hit_kind_rank(right.kind))
@@ -344,13 +418,33 @@ impl AppIndex {
             .any(|entry| entry.source == AppSource::StartMenu && launch_key(&entry.target) == key)
     }
 
+    /// 每次后台发布新快照时递增。
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.shared.revision.load(Ordering::Acquire)
+    }
+
+    /// 新快照发布后回调，用于通知界面重载开着的应用墙与搜索条。回调在释放内部锁后执行。
+    pub fn set_on_published(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *lock_mutex(&self.shared.on_published) = Some(callback);
+    }
+
+    /// 取出不依赖外部查询锁的刷新句柄，供后台刷新线程使用。
+    #[must_use]
+    pub fn refresh_handle(&self) -> AppRefreshHandle {
+        AppRefreshHandle {
+            shared: Arc::clone(&self.shared),
+            tx: self.tx.clone(),
+        }
+    }
+
     /// 只重建开始菜单来源，并等到这次重建结束。
     pub fn refresh_start_menu(&self) -> Result<RefreshReport, IndexError> {
         let ticket = self.submit(RebuildKind::StartMenu)?;
         self.wait(ticket, Duration::from_secs(30))
     }
 
-    /// 重新枚举全部来源并替换缓存。这是内部接口，不是设置里的按钮。
+    /// 重新枚举全部来源并替换缓存。
     pub fn refresh(&self) -> Result<RefreshReport, IndexError> {
         self.refresh_timeout(Duration::from_secs(180))
     }
@@ -361,54 +455,66 @@ impl AppIndex {
     }
 
     pub fn wait_idle(&self) -> Result<RefreshReport, IndexError> {
-        let ticket = self.submitted.load(Ordering::SeqCst);
-        if ticket == 0 {
-            return Ok(lock_mutex(&self.shared.gate).report.clone());
-        }
+        let ticket = Arc::clone(&lock_mutex(&self.shared.gate).latest);
         self.wait(ticket, Duration::from_secs(180))
     }
 
-    fn submit(&self, kind: RebuildKind) -> Result<u64, IndexError> {
-        let ticket = self.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        self.tx
-            .send(Msg {
-                ticket,
-                kind,
-                shutdown: false,
-            })
-            .map_err(|_| IndexError::WorkerStopped)?;
-        Ok(ticket)
+    fn submit(&self, kind: RebuildKind) -> Result<Ticket, IndexError> {
+        submit_rebuild(&self.tx, &self.shared, kind)
     }
 
-    fn wait(&self, ticket: u64, timeout: Duration) -> Result<RefreshReport, IndexError> {
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock_mutex(&self.shared.gate);
-        while guard.done_ticket < ticket {
-            if guard.stopped {
-                return Err(IndexError::WorkerStopped);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(IndexError::Timeout);
-            }
-            let (next, wait) = self
-                .shared
-                .cv
-                .wait_timeout(guard, deadline - now)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next;
-            if wait.timed_out() && guard.done_ticket < ticket {
-                return Err(IndexError::Timeout);
-            }
+    fn wait(&self, ticket: Ticket, timeout: Duration) -> Result<RefreshReport, IndexError> {
+        wait_ticket(&self.shared, ticket, timeout)
+    }
+}
+
+fn submit_rebuild(
+    tx: &Sender<Msg>,
+    shared: &Shared,
+    kind: RebuildKind,
+) -> Result<Ticket, IndexError> {
+    let ticket = Ticket::default();
+    let mut gate = lock_mutex(&shared.gate);
+    tx.send(Msg {
+        ticket: Some(Arc::clone(&ticket)),
+        kind,
+        shutdown: false,
+    })
+    .map_err(|_| IndexError::WorkerStopped)?;
+    gate.latest = Arc::clone(&ticket);
+    Ok(ticket)
+}
+
+fn wait_ticket(
+    shared: &Shared,
+    ticket: Ticket,
+    timeout: Duration,
+) -> Result<RefreshReport, IndexError> {
+    let deadline = Instant::now() + timeout;
+    let mut guard = lock_mutex(&shared.gate);
+    loop {
+        if let Some(report) = ticket.get() {
+            return Ok(report.clone());
         }
-        Ok(guard.report.clone())
+        if guard.stopped {
+            return Err(IndexError::WorkerStopped);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(IndexError::Timeout);
+        }
+        let (next, _) = shared
+            .cv
+            .wait_timeout(guard, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next;
     }
 }
 
 impl Drop for AppIndex {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg {
-            ticket: 0,
+            ticket: None,
             kind: RebuildKind::All,
             shutdown: true,
         });
@@ -438,23 +544,17 @@ pub(crate) fn open_with(options: OpenOptions) -> Result<AppIndex, IndexError> {
         published: RwLock::new(published),
         catalog: RwLock::new(options.user_catalog),
         gate: Mutex::new(Gate {
-            done_ticket: 0,
+            latest: Arc::new(OnceLock::from(report)),
             stopped: false,
-            report,
         }),
         cv: Condvar::new(),
         cache_path: options.cache_path,
+        revision: AtomicU64::new(0),
+        on_published: Mutex::new(None),
     });
     let (tx, rx) = mpsc::channel();
-    let submitted = Arc::new(AtomicU64::new(0));
     if options.background_rebuild {
-        let ticket = submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        tx.send(Msg {
-            ticket,
-            kind: RebuildKind::All,
-            shutdown: false,
-        })
-        .map_err(|_| IndexError::WorkerStopped)?;
+        submit_rebuild(&tx, &shared, RebuildKind::All)?;
     }
     let enumerator = match options.enumerator {
         Some(enumerator) => enumerator,
@@ -481,7 +581,6 @@ pub(crate) fn open_with(options: OpenOptions) -> Result<AppIndex, IndexError> {
     Ok(AppIndex {
         shared,
         tx,
-        submitted,
         worker: Some(worker),
         cache_status,
     })
@@ -524,7 +623,15 @@ fn worker_main(
     let _notify = WorkerExit(Arc::clone(&shared));
     let watcher = if watch {
         let directories = enumerator.watch_directories();
-        spawn_watcher(directories, tx, debounce)
+        let shallow_directories = enumerator.watch_shallow_directories();
+        let system_registry = enumerator.watch_system_registry();
+        spawn_watcher(
+            directories,
+            shallow_directories,
+            system_registry,
+            tx,
+            debounce,
+        )
     } else {
         None
     };
@@ -532,7 +639,6 @@ fn worker_main(
         let shutdown = batch.iter().any(|msg| msg.shutdown);
         let rebuilds: Vec<&Msg> = batch.iter().filter(|msg| !msg.shutdown).collect();
         if !rebuilds.is_empty() {
-            let ticket = rebuilds.iter().map(|msg| msg.ticket).max().unwrap_or(0);
             let kind = combine_kind(rebuilds.iter().map(|msg| msg.kind));
             let outcome = rebuild(
                 &mut *enumerator,
@@ -541,7 +647,7 @@ fn worker_main(
                 &shared.cache_path,
                 &shared,
             );
-            publish(&shared, outcome, ticket);
+            publish(&shared, outcome, &rebuilds);
         }
         if shutdown {
             drop(watcher);
@@ -577,17 +683,21 @@ struct RebuildOutcome {
 
 fn combine_kind(kinds: impl Iterator<Item = RebuildKind>) -> RebuildKind {
     let mut all = false;
+    let mut system = false;
     let mut start_menu = false;
     let mut user = false;
     for kind in kinds {
         match kind {
             RebuildKind::All => all = true,
+            RebuildKind::System => system = true,
             RebuildKind::StartMenu => start_menu = true,
             RebuildKind::User => user = true,
         }
     }
-    if all || (start_menu && user) {
+    if all || ((system || start_menu) && user) {
         RebuildKind::All
+    } else if system {
+        RebuildKind::System
     } else if user {
         RebuildKind::User
     } else {
@@ -605,6 +715,7 @@ fn rebuild(
     let started = Instant::now();
     let sources: &[AppSource] = match kind {
         RebuildKind::All => &AppSource::ALL,
+        RebuildKind::System => &AppSource::SYSTEM,
         RebuildKind::StartMenu => &[AppSource::StartMenu],
         RebuildKind::User => &[AppSource::Portable, AppSource::Alias],
     };
@@ -651,7 +762,7 @@ fn rebuild(
     }
 }
 
-fn publish(shared: &Shared, outcome: RebuildOutcome, ticket: u64) {
+fn publish(shared: &Shared, outcome: RebuildOutcome, requests: &[&Msg]) {
     let mut report = outcome.report;
     let published = build_published(outcome.entries);
     report.entry_count = published.entries.len();
@@ -661,12 +772,20 @@ fn publish(shared: &Shared, outcome: RebuildOutcome, ticket: u64) {
     }
     {
         let mut gate = lock_mutex(&shared.gate);
-        if ticket > gate.done_ticket {
-            gate.done_ticket = ticket;
+        shared.revision.fetch_add(1, Ordering::Release);
+        for ticket in requests.iter().filter_map(|msg| msg.ticket.as_ref()) {
+            let _ = ticket.set(report.clone());
         }
-        gate.report = report;
+        // 自动刷新没有请求方。仅在没有更新请求等待时更新 wait_idle 的快照。
+        if gate.latest.get().is_some() && requests.iter().all(|msg| msg.ticket.is_none()) {
+            gate.latest = Arc::new(OnceLock::from(report));
+        }
     }
     shared.cv.notify_all();
+    let callback = lock_mutex(&shared.on_published).clone();
+    if let Some(callback) = callback {
+        let _ = catch_unwind(AssertUnwindSafe(move || callback()));
+    }
 }
 
 fn build_published(entries: Vec<AppEntry>) -> Published {
@@ -719,9 +838,9 @@ fn fold_name(name: &str) -> String {
     name.trim().chars().flat_map(char::to_lowercase).collect()
 }
 
-/// 应用墙只列开始菜单来源。隐藏键与搜索共用。
+/// 应用墙列面向用户的可启动来源（开始菜单、商店应用、便携应用）。隐藏键与搜索共用。
 fn listed_on_wall(entry: &AppEntry, hidden: &std::collections::HashSet<String>) -> bool {
-    if entry.source != AppSource::StartMenu {
+    if !entry.source.is_wall_source() {
         return false;
     }
     let key = launch_key(&entry.target);
@@ -738,27 +857,41 @@ fn hidden_keys(catalog: &RwLock<UserCatalog>) -> std::collections::HashSet<Strin
 
 fn spawn_watcher(
     directories: Vec<PathBuf>,
+    shallow_directories: Vec<PathBuf>,
+    system_registry: bool,
     tx: Sender<Msg>,
     debounce: Duration,
 ) -> Option<Watcher> {
-    if directories.is_empty() {
+    if directories.is_empty() && shallow_directories.is_empty() && !system_registry {
         return None;
     }
     #[cfg(windows)]
     {
-        super::windows::watch::spawn(directories, debounce, move || {
-            let _ = tx.send(Msg {
-                ticket: 0,
-                kind: RebuildKind::StartMenu,
-                shutdown: false,
-            });
-        })
+        super::windows::watch::spawn(
+            directories,
+            shallow_directories,
+            system_registry,
+            debounce,
+            move || {
+                let _ = tx.send(Msg {
+                    ticket: None,
+                    kind: RebuildKind::System,
+                    shutdown: false,
+                });
+            },
+        )
         .ok()
         .map(Watcher::Windows)
     }
     #[cfg(not(windows))]
     {
-        let _ = (directories, tx, debounce);
+        let _ = (
+            directories,
+            shallow_directories,
+            system_registry,
+            tx,
+            debounce,
+        );
         None
     }
 }
@@ -1135,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_lists_start_menu_entries_and_search_keeps_the_other_sources() {
+    fn wall_includes_start_menu_store_and_portable_and_excludes_path_tools() {
         let notepad = entry("记事本", AppSource::StartMenu, r"C:\Windows\notepad.exe");
         let ipconfig = entry(
             "ipconfig",
@@ -1153,6 +1286,10 @@ mod tests {
         calculator.target = LaunchTarget::Aumid {
             aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
         };
+        calculator.alternate_names = crate::apps::rules::store_alternate_names(
+            "计算器",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        );
         let (_temp, index) = open_cached(&[
             notepad,
             ipconfig,
@@ -1163,11 +1300,21 @@ mod tests {
         ]);
         index.hide(&launch_key(&hidden.target)).unwrap();
 
-        assert_eq!(wall_names(&index, ""), vec!["记事本".to_owned()]);
+        assert_eq!(
+            wall_names(&index, ""),
+            vec![
+                "便携工具".to_owned(),
+                "计算器".to_owned(),
+                "记事本".to_owned(),
+            ]
+        );
         assert!(wall_names(&index, "ipconfig").is_empty());
         assert!(wall_names(&index, "javaw").is_empty());
-        assert!(wall_names(&index, "便携").is_empty());
-        assert!(wall_names(&index, "计算").is_empty());
+        assert_eq!(wall_names(&index, "便携"), vec!["便携工具".to_owned()]);
+        assert_eq!(wall_names(&index, "计算"), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "jsq"), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "jisuanqi"), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "calc"), vec!["计算器".to_owned()]);
         assert!(wall_names(&index, "命令").is_empty());
         assert!(
             index
@@ -1186,6 +1333,301 @@ mod tests {
                 .query("计算器")
                 .iter()
                 .any(|hit| hit.entry.name == "计算器")
+        );
+    }
+
+    type SourceMap = std::collections::HashMap<AppSource, Result<Vec<AppEntry>, String>>;
+
+    struct DynamicSources {
+        results: Arc<Mutex<SourceMap>>,
+        gate: Option<Arc<Delay>>,
+    }
+
+    impl SourceEnumerator for DynamicSources {
+        fn enumerate(&mut self, source: AppSource) -> Result<Vec<AppEntry>, String> {
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
+            lock_mutex(&self.results)
+                .get(&source)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn store_app_supports_alias_hide_restore_uninstall_and_reinstall() {
+        let temp = TempDir::new();
+        let cache_path = temp.path().join("apps.json");
+        let aumid = LaunchTarget::Aumid {
+            aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+        };
+        let store_calc = AppEntry {
+            name: "计算器".into(),
+            source: AppSource::Store,
+            target: aumid.clone(),
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: crate::apps::rules::store_alternate_names(
+                "计算器",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
+        };
+        let shared_results = Arc::new(Mutex::new(std::collections::HashMap::from([(
+            AppSource::Store,
+            Ok(vec![store_calc.clone()]),
+        )])));
+        let index = open_with(OpenOptions {
+            cache_path,
+            extra_shortcut_dir: None,
+            watch: false,
+            background_rebuild: false,
+            debounce: Duration::from_millis(50),
+            enumerator: Some(Box::new(DynamicSources {
+                results: Arc::clone(&shared_results),
+                gate: None,
+            })),
+            cache_log: None,
+            user_catalog: UserCatalog {
+                portable: Vec::new(),
+                aliases: vec![crate::apps::AppAlias {
+                    name: "算盘".into(),
+                    target: aumid.clone(),
+                }],
+                hidden: Vec::new(),
+            },
+        })
+        .unwrap();
+
+        index.refresh_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(wall_names(&index, ""), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "算盘"), vec!["计算器".to_owned()]);
+        assert_eq!(index.query("算盘")[0].entry.name, "计算器");
+        assert_eq!(wall_names(&index, "jsq"), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "calc"), vec!["计算器".to_owned()]);
+
+        // 隐藏与恢复：搜索与应用墙共用规则。
+        let key = launch_key(&aumid);
+        index.hide(&key).unwrap();
+        assert!(wall_names(&index, "").is_empty());
+        assert!(wall_names(&index, "计算器").is_empty());
+        assert!(index.query("计算器").is_empty());
+        assert!(index.query("算盘").is_empty());
+        assert_eq!(index.hidden_apps()[0].name, "计算器");
+        assert!(index.restore(&key));
+        assert_eq!(wall_names(&index, ""), vec!["计算器".to_owned()]);
+        assert_eq!(index.query("计算器").len(), 1);
+
+        // 卸载后刷新消失；重装后刷新重新出现且别名仍然生效。
+        lock_mutex(&shared_results).insert(AppSource::Store, Ok(Vec::new()));
+        index.refresh_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wall_names(&index, "").is_empty());
+        assert!(index.query("计算器").is_empty());
+
+        lock_mutex(&shared_results).insert(AppSource::Store, Ok(vec![store_calc]));
+        index.refresh_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(wall_names(&index, ""), vec!["计算器".to_owned()]);
+        assert_eq!(wall_names(&index, "算盘"), vec!["计算器".to_owned()]);
+    }
+
+    #[test]
+    fn single_source_failure_keeps_previous_snapshot_and_formats_feedback() {
+        let temp = TempDir::new();
+        let cache_path = temp.path().join("apps.json");
+        let store_calc = AppEntry {
+            name: "计算器".into(),
+            source: AppSource::Store,
+            target: LaunchTarget::Aumid {
+                aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+            },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: Vec::new(),
+        };
+        let desktop_v1 = entry("旧桌面", AppSource::StartMenu, r"C:\Apps\old.exe");
+        let desktop_v2 = entry("新桌面", AppSource::StartMenu, r"C:\Apps\new.exe");
+        let shared_results = Arc::new(Mutex::new(std::collections::HashMap::from([
+            (AppSource::Store, Ok(vec![store_calc])),
+            (AppSource::StartMenu, Ok(vec![desktop_v1])),
+        ])));
+        let index = open_with(OpenOptions {
+            cache_path,
+            extra_shortcut_dir: None,
+            watch: false,
+            background_rebuild: false,
+            debounce: Duration::from_millis(50),
+            enumerator: Some(Box::new(DynamicSources {
+                results: Arc::clone(&shared_results),
+                gate: None,
+            })),
+            cache_log: None,
+            user_catalog: UserCatalog::default(),
+        })
+        .unwrap();
+
+        let first = index.refresh_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            format_refresh_feedback(&Ok(first)),
+            RefreshFeedback {
+                status: "已刷新 2 个应用".into(),
+                is_error: false,
+            }
+        );
+
+        // 商店来源失败，开始菜单更新：商店上次有效快照保留，开始菜单替换为新快照。
+        {
+            let mut map = lock_mutex(&shared_results);
+            map.insert(AppSource::Store, Err("商店应用枚举中断".into()));
+            map.insert(AppSource::StartMenu, Ok(vec![desktop_v2]));
+        }
+        let second = index.refresh_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second.errors.len(), 1);
+        assert_eq!(second.errors[0].source, AppSource::Store);
+        assert_eq!(
+            wall_names(&index, ""),
+            vec!["新桌面".to_owned(), "计算器".to_owned()]
+        );
+        assert!(index.query("旧桌面").is_empty());
+        assert_eq!(
+            format_refresh_feedback(&Ok(second)),
+            RefreshFeedback {
+                status: "商店应用刷新失败，已保留上次结果".into(),
+                is_error: true,
+            }
+        );
+
+        let err_feedback = format_refresh_feedback(&Err("超时".into()));
+        assert_eq!(
+            err_feedback,
+            RefreshFeedback {
+                status: "刷新失败：超时".into(),
+                is_error: true,
+            }
+        );
+    }
+
+    #[test]
+    fn completed_refresh_keeps_its_own_report_after_the_next_publish() {
+        let (_temp, index) = open_cached(&[]);
+        let ticket = index.submit(RebuildKind::All).unwrap();
+        let first = index.wait_idle().unwrap();
+        let mut catalog = index.user_catalog();
+        catalog
+            .portable
+            .push(entry("Beta", AppSource::Portable, r"C:\Beta.exe"));
+        let next = index.set_user_catalog(catalog).unwrap();
+        assert_eq!(first.entry_count, 0);
+        assert_eq!(next.entry_count, 1);
+        assert_eq!(index.wait(ticket, Duration::ZERO).unwrap(), first);
+        assert_eq!(index.wait_idle().unwrap(), next);
+    }
+
+    #[test]
+    fn refresh_handle_runs_without_blocking_queries_and_notifies_on_publish() {
+        let temp = TempDir::new();
+        let cache_path = temp.path().join("apps.json");
+        let cached = entry("已有应用", AppSource::StartMenu, r"C:\Apps\existing.exe");
+        cache::save_cache(&cache_path, &[cached]).unwrap();
+        let delay = Delay::new();
+        let added = AppEntry {
+            name: "新商店应用".into(),
+            source: AppSource::Store,
+            target: LaunchTarget::Aumid {
+                aumid: "Contoso.FreshApp_8wekyb3d8bbwe!App".into(),
+            },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: Vec::new(),
+        };
+        let shared_results = Arc::new(Mutex::new(std::collections::HashMap::from([(
+            AppSource::Store,
+            Ok(vec![added]),
+        )])));
+        let index = open_with(OpenOptions {
+            cache_path,
+            extra_shortcut_dir: None,
+            watch: false,
+            background_rebuild: false,
+            debounce: Duration::from_millis(50),
+            enumerator: Some(Box::new(DynamicSources {
+                results: Arc::clone(&shared_results),
+                gate: Some(Arc::clone(&delay)),
+            })),
+            cache_log: None,
+            user_catalog: UserCatalog::default(),
+        })
+        .unwrap();
+
+        let (notify, notified) = mpsc::channel();
+        index.set_on_published(Arc::new(move || {
+            let _ = notify.send(());
+        }));
+        let rev_before = index.revision();
+        let handle = index.refresh_handle();
+        let worker = std::thread::spawn(move || handle.refresh());
+
+        // 刷新阻塞在枚举阶段时，查询和应用墙立即可读，不阻塞。
+        assert_eq!(wall_names(&index, ""), vec!["已有应用".to_owned()]);
+        assert_eq!(index.query("已有应用").len(), 1);
+
+        delay.release();
+        let report = worker.join().unwrap().unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(wall_names(&index, ""), vec!["新商店应用".to_owned()]);
+        assert!(index.revision() > rev_before);
+        // 回执先于回调唤醒等待线程，不能用 join 推断发布回调已经结束。
+        notified.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(index);
+        assert!(notified.try_recv().is_err());
+    }
+
+    #[test]
+    fn portable_matching_path_tool_is_promoted_to_wall_and_distinct_args_stay_separate() {
+        let path_tool = entry("tool", AppSource::Path, r"D:\Bin\tool.exe");
+        let work_profile = AppEntry {
+            name: "工具工作版".into(),
+            source: AppSource::StartMenu,
+            target: LaunchTarget::Path {
+                path: PathBuf::from(r"D:\Bin\tool.exe"),
+                args: "--profile work".into(),
+                working_directory: None,
+            },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: Vec::new(),
+        };
+        let personal_profile = AppEntry {
+            name: "工具个人版".into(),
+            source: AppSource::StartMenu,
+            target: LaunchTarget::Path {
+                path: PathBuf::from(r"D:\Bin\tool.exe"),
+                args: "--profile personal".into(),
+                working_directory: None,
+            },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names: Vec::new(),
+        };
+        let (_temp, index) = open_cached(&[path_tool, work_profile, personal_profile]);
+        index
+            .set_user_catalog(UserCatalog {
+                portable: vec![entry("我的工具", AppSource::Portable, r"d:\bin\tool.exe")],
+                aliases: Vec::new(),
+                hidden: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            wall_names(&index, ""),
+            vec![
+                "工具个人版".to_owned(),
+                "工具工作版".to_owned(),
+                "我的工具".to_owned(),
+            ]
         );
     }
 }

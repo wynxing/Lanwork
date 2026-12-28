@@ -99,7 +99,8 @@ pub(crate) fn read_shortcut(path: &Path) -> Option<AppEntry> {
         }
     };
 
-    let file = existing_target(&target)?;
+    // SLGP_RAWPATH (0x4) 作为回退，兼容只保存环境变量路径、GetPath(0) 返回空的快捷方式。
+    let file = existing_target(&target).or_else(|| existing_target(&read_path(&link, 0x4)))?;
     let name = localized_display_name(path).unwrap_or(stem);
     if name.trim().is_empty() {
         return None;

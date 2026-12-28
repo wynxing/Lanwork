@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::apps::{
-    AppHit, AppIndex, HiddenApp, LaunchTarget, UserCatalog, WallEntry, launch_key,
-    load_user_catalog, save_user_catalog,
+    AppHit, AppIndex, AppRefreshHandle, HiddenApp, LaunchTarget, RefreshReport, UserCatalog,
+    WallEntry, launch_key, load_user_catalog, save_user_catalog,
 };
 use crate::files::{
     FILE_INDEX_UNAVAILABLE, FileCommands, FileHit, FileKind, FileQueryResult, FileSource,
@@ -54,7 +54,7 @@ impl Monotonic for SystemClock {
 pub trait AppLookup: Send {
     fn query(&mut self, text: &str) -> Vec<AppHit>;
 
-    /// 应用墙。[`crate::apps::AppIndex`] 只列开始菜单来源里未隐藏的条目。
+    /// 应用墙。[`crate::apps::AppIndex`] 列面向用户的可启动来源（开始菜单、商店应用、便携应用）里未隐藏的条目。
     /// 默认实现没有整表，只把非空过滤交给 [`Self::query`]。
     fn wall(&mut self, filter: &str) -> Vec<WallEntry> {
         let filter = filter.trim();
@@ -99,8 +99,21 @@ pub trait AppLookup: Send {
 
     /// 重新枚举全部来源。默认不支持。
     fn refresh_all(&mut self) -> Result<(), String> {
+        self.refresh_all_report().map(|_| ())
+    }
+
+    /// 重新枚举全部来源并返回刷新报告（含单一来源失败与缓存写盘结果）。默认不支持。
+    fn refresh_all_report(&mut self) -> Result<RefreshReport, String> {
         Err("应用索引不支持刷新".to_owned())
     }
+
+    /// 取出不依赖外部查询锁的刷新句柄。正式 [`AppIndex`] 返回 `Some`，测试替身返回 `None`。
+    fn refresh_handle(&self) -> Option<AppRefreshHandle> {
+        None
+    }
+
+    /// 新快照发布后回调，用于通知界面重载应用墙与搜索条。
+    fn set_on_apps_changed(&mut self, _callback: Arc<dyn Fn() + Send + Sync>) {}
 
     /// 当前索引里有没有这个启动键。默认没有。
     fn contains_launch_key(&mut self, _key: &str) -> bool {
@@ -154,6 +167,18 @@ impl AppLookup for AppIndex {
         AppIndex::refresh(self)
             .map(|_| ())
             .map_err(|err| err.to_string())
+    }
+
+    fn refresh_all_report(&mut self) -> Result<RefreshReport, String> {
+        AppIndex::refresh(self).map_err(|err| err.to_string())
+    }
+
+    fn refresh_handle(&self) -> Option<AppRefreshHandle> {
+        Some(AppIndex::refresh_handle(self))
+    }
+
+    fn set_on_apps_changed(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        AppIndex::set_on_published(self, callback);
     }
 
     fn contains_launch_key(&mut self, key: &str) -> bool {
@@ -414,14 +439,36 @@ impl Dispatch {
         Ok(())
     }
 
-    /// 只重建开始菜单来源，并等到结束。
+    /// 只重建开始菜单来源，并等到结束。正式索引在释放应用查询锁后等待，不阻塞搜索条和应用墙。
     pub fn refresh_start_menu(&self) -> Result<(), String> {
+        let handle = storage::lock_mutex(&self.apps).refresh_handle();
+        if let Some(handle) = handle {
+            return handle
+                .refresh_start_menu()
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+        }
         storage::lock_mutex(&self.apps).refresh_start_menu()
     }
 
-    /// 重新枚举全部应用来源，并等到结束。
+    /// 重新枚举全部应用来源，并等到结束。正式索引在释放应用查询锁后等待，不阻塞搜索条和应用墙。
     pub fn refresh_apps(&self) -> Result<(), String> {
-        storage::lock_mutex(&self.apps).refresh_all()
+        self.refresh_apps_report().map(|_| ())
+    }
+
+    /// 重新枚举全部应用来源并返回刷新报告（含单一来源失败与缓存结果）。
+    /// 正式索引在释放应用查询锁后等待，不阻塞搜索条和应用墙。
+    pub fn refresh_apps_report(&self) -> Result<RefreshReport, String> {
+        let handle = storage::lock_mutex(&self.apps).refresh_handle();
+        if let Some(handle) = handle {
+            return handle.refresh().map_err(|err| err.to_string());
+        }
+        storage::lock_mutex(&self.apps).refresh_all_report()
+    }
+
+    /// 订阅应用索引发布事件（启动后台重建、目录/注册表监听自动更新或手动刷新完成后触发）。
+    pub fn set_on_apps_changed(&self, callback: impl Fn() + Send + Sync + 'static) {
+        storage::lock_mutex(&self.apps).set_on_apps_changed(Arc::new(callback));
     }
 
     /// 当前索引里有没有这个启动键。

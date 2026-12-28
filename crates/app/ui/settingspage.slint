@@ -8,7 +8,7 @@
 // 其他页：版本块高 88，其下「外部 AI」一行高 48。
 // 开关打开后下一行高 40：名称框宽 180、高 30，左缘与这一列文字相同；「授权」在右侧，间隔 8，同高。
 // 再往下是 token（高 30）、端点（高 28）、客户端，都从同一左缘起。客户端右侧是状态和「撤销」。
-// 然后是「隐藏的应用」。
+// 再往下是「应用索引」一行高 48，右侧是「刷新应用」。然后是「隐藏的应用」。
 // 控件左缘相对窗口是 64+132+16+120=332。第 i 行中心相对本页是 8+48*i+24。
 // 数据页「更换」「立即备份」「导出」「导入」贴在行的右边，右边距 16。按钮宽是文字宽加 20。
 // 「导入未完成」为真时，右侧每一类的内容下移 36。
@@ -103,6 +103,12 @@ export global SettingsPageData {
     in property <[SettingsHiddenApp]> hidden-apps;
     callback restore-hidden(int);
 
+    in property <string> apps-refresh-action: "刷新应用";
+    in property <bool> apps-refresh-enabled: true;
+    in property <string> apps-refresh-status;
+    in property <bool> apps-refresh-error: false;
+    callback refresh-apps();
+
     in property <bool> external-ai: false;
     in property <bool> external-unavailable: false;
     in property <string> external-token;
@@ -127,6 +133,9 @@ export global SettingsPageData {
     in-out property <SettingsLayoutBox> external-client-name;
     in-out property <SettingsLayoutBox> external-client-status;
     in-out property <SettingsLayoutBox> external-revoke;
+    in-out property <SettingsLayoutBox> apps-refresh-row;
+    in-out property <SettingsLayoutBox> apps-refresh-btn;
+    in-out property <SettingsLayoutBox> apps-refresh-status-box;
 }
 
 component Row inherits Rectangle {
@@ -617,6 +626,13 @@ component OtherPage inherits Rectangle {
         }
     }
 
+    property <bool> apps-status-on: SettingsPageData.apps-refresh-status != "";
+    changed apps-status-on => {
+        if !apps-status-on {
+            SettingsPageData.apps-refresh-status-box = root.hidden-box();
+        }
+    }
+
     VerticalLayout {
         padding-left: 16px;
         padding-right: 16px;
@@ -896,6 +912,44 @@ component OtherPage inherits Rectangle {
                     height: 1px;
                     width: parent.width;
                     background: root.c.divider;
+                }
+            }
+        }
+
+        apps-refresh-row := Row {
+            name: "应用索引";
+            c: root.c;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + apps-refresh-btn.absolute-position.x + apps-refresh-btn.absolute-position.y + apps-refresh-btn.width + apps-refresh-btn.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.apps-refresh-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                SettingsPageData.apps-refresh-btn = root.layout-box(apps-refresh-btn.absolute-position.x, apps-refresh-btn.absolute-position.y, apps-refresh-btn.width, apps-refresh-btn.height);
+            }
+
+            apps-refresh-btn := Btn {
+                x: parent.width - self.width;
+                y: (parent.height - self.height) / 2;
+                text: SettingsPageData.apps-refresh-action;
+                enabled: SettingsPageData.apps-refresh-enabled;
+                c: root.c;
+                clicked => {
+                    SettingsPageData.refresh-apps();
+                }
+            }
+
+            if SettingsPageData.apps-refresh-status != "": apps-refresh-status-text := Text {
+                x: 120px;
+                width: max(0px, parent.width - 120px - apps-refresh-btn.width - 8px);
+                height: parent.height - 1px;
+                text: SettingsPageData.apps-refresh-status;
+                color: SettingsPageData.apps-refresh-error ? root.c.critical : root.c.secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+
+                property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+                changed geom => {
+                    SettingsPageData.apps-refresh-status-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                 }
             }
         }

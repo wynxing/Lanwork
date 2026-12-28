@@ -182,6 +182,13 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
             config.clone(),
         );
         appwall::install(wall.clone_strong(), Arc::clone(dispatch), store.clone());
+        dispatch.set_on_apps_changed(|| {
+            let _ = slint::invoke_from_event_loop(|| {
+                appwall::reload();
+                searchbar::requery();
+                crate::panel::refresh_hidden_apps();
+            });
+        });
     }
     let icons = icons.unwrap_or_else(|| {
         Arc::new(Mutex::new(IconCache::with_disk(

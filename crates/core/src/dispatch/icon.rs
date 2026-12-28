@@ -561,17 +561,25 @@ mod shell {
         }
         .ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;
-        // SAFETY: 只请求图标，不创建窗口。失败时没有位图需要释放。
-        let bitmap = unsafe {
-            factory.GetImage(
-                SIZE {
-                    cx: ICON_EDGE_PX,
-                    cy: ICON_EDGE_PX,
-                },
-                SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_RESIZETOFIT.0),
-            )
-        }
-        .ok()?;
+        // SAFETY: 只请求图标，不创建窗口。商店应用若不支持 ICONONLY，再回退到 RESIZETOFIT 取包徽标。
+        let size = SIZE {
+            cx: ICON_EDGE_PX,
+            cy: ICON_EDGE_PX,
+        };
+        let bitmap =
+            unsafe { factory.GetImage(size, SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_RESIZETOFIT.0)) }
+                .or_else(|err| {
+                    let is_store = key
+                        .path
+                        .get(..17)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"shell:AppsFolder\"));
+                    if is_store {
+                        unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT) }
+                    } else {
+                        Err(err)
+                    }
+                })
+                .ok()?;
         let bitmap = Bitmap(bitmap);
         let (width, height) = bitmap_size(bitmap.0)?;
         // SAFETY: 参数是空的屏幕 DC。返回的句柄只交给下面的 Drop；失败时句柄无效。

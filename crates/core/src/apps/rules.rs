@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::model::{AppEntry, LaunchTarget, normalize_path_key};
+use super::model::{AppEntry, LaunchTarget, normalize_path_key, push_alternate};
 
 /// Flow Launcher `HideUninstallersFilter` 的固定文件名。
 const UNINSTALLER_FILE_NAMES: [&str; 4] = [
@@ -104,12 +104,132 @@ pub(crate) fn is_package_aumid(aumid: &str) -> bool {
         return false;
     };
     !app.is_empty()
+        && !app.chars().any(char::is_whitespace)
         && !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
         && name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
         && publisher.len() == 13
         && publisher.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// `shell:AppsFolder` 里某一项的过滤判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreItemDecision {
+    Accepted,
+    MissingAumid,
+    Hidden,
+    NotPackageAumid,
+    InvalidDisplayName,
+}
+
+/// 商店应用的显示名必须已解析且可读，拒绝空白、未解析的 `ms-resource:` / `@{...}`
+/// 以及直接退回原始 AUMID 的异常系统组件。
+#[must_use]
+pub(crate) fn is_valid_store_display_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ms-resource:") {
+        return false;
+    }
+    if lower.starts_with("@{") && lower.contains("ms-resource:") {
+        return false;
+    }
+    !is_package_aumid(trimmed)
+}
+
+#[must_use]
+pub(crate) fn classify_store_item(
+    aumid: Option<&str>,
+    display_name: Option<&str>,
+    hidden: bool,
+) -> StoreItemDecision {
+    let Some(aumid) = aumid.map(str::trim).filter(|text| !text.is_empty()) else {
+        return StoreItemDecision::MissingAumid;
+    };
+    if hidden {
+        return StoreItemDecision::Hidden;
+    }
+    if !is_package_aumid(aumid) {
+        return StoreItemDecision::NotPackageAumid;
+    }
+    let Some(name) = display_name else {
+        return StoreItemDecision::InvalidDisplayName;
+    };
+    if !is_valid_store_display_name(name) {
+        return StoreItemDecision::InvalidDisplayName;
+    }
+    StoreItemDecision::Accepted
+}
+
+const GENERIC_STORE_TOKENS: [&str; 11] = [
+    "app",
+    "application",
+    "client",
+    "desktop",
+    "store",
+    "windows",
+    "microsoft",
+    "main",
+    "default",
+    "entry",
+    "start",
+];
+
+fn is_useful_store_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.len() < 2 || trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    if trimmed.contains('{') || trimmed.contains('}') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("appx") {
+        return false;
+    }
+    !GENERIC_STORE_TOKENS.contains(&lower.as_str())
+}
+
+/// 从打包应用 AUMID 提取可搜索的英文备用名，避免引入 `Microsoft`、`App` 等噪声词。
+#[must_use]
+pub(crate) fn store_alternate_names(display_name: &str, aumid: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some((family, app)) = aumid.trim().split_once('!') else {
+        return out;
+    };
+    let Some((pkg_name, _publisher)) = family.rsplit_once('_') else {
+        return out;
+    };
+    if let Some(leaf) = pkg_name.rsplit('.').next()
+        && is_useful_store_token(leaf)
+    {
+        push_alternate(&mut out, display_name, leaf);
+        if leaf
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("windows"))
+            && leaf.len() > 7
+        {
+            let suffix = &leaf[7..];
+            if suffix.len() >= 3
+                && suffix.as_bytes()[0].is_ascii_alphabetic()
+                && !suffix.eq_ignore_ascii_case("app")
+            {
+                push_alternate(&mut out, display_name, suffix);
+            }
+        }
+    }
+    if let Some(app_leaf) = app.rsplit('.').next()
+        && is_useful_store_token(app_leaf)
+    {
+        push_alternate(&mut out, display_name, app_leaf);
+    }
+    out
 }
 
 /// 读 `.url` 正文。只取 `[InternetShortcut]` 段内的第一条非空 `URL=`。
@@ -324,6 +444,15 @@ mod tests {
         assert!(is_package_aumid(
             "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT"
         ));
+        assert!(is_package_aumid(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+        ));
+        assert!(is_package_aumid(
+            "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+        ));
+        assert!(is_package_aumid(
+            "TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm!Telegram.TelegramDesktop.Store"
+        ));
         assert!(!is_package_aumid("Chrome"));
         assert!(!is_package_aumid("Chrome._crx_abcdefghijklmnop"));
         assert!(!is_package_aumid(
@@ -332,6 +461,91 @@ mod tests {
         assert!(!is_package_aumid("Microsoft.Windows.Explorer"));
         assert!(!is_package_aumid("Name_8wekyb3d8bbwe!"));
         assert!(!is_package_aumid("Name_short!App"));
+        assert!(!is_package_aumid(".LeadingDot_8wekyb3d8bbwe!App"));
+        assert!(!is_package_aumid("TrailingDot._8wekyb3d8bbwe!App"));
+        assert!(!is_package_aumid("Valid.Name_8wekyb3d8bbwe!Bad App"));
+    }
+
+    #[test]
+    fn store_item_classification_filters_hidden_and_unresolved_components() {
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+                Some("计算器"),
+                false,
+            ),
+            StoreItemDecision::Accepted
+        );
+        assert_eq!(
+            classify_store_item(None, Some("计算器"), false),
+            StoreItemDecision::MissingAumid
+        );
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+                Some("计算器"),
+                true,
+            ),
+            StoreItemDecision::Hidden
+        );
+        assert_eq!(
+            classify_store_item(Some("Chrome"), Some("Google Chrome"), false),
+            StoreItemDecision::NotPackageAumid
+        );
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+                None,
+                false,
+            ),
+            StoreItemDecision::InvalidDisplayName
+        );
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.SystemComp_8wekyb3d8bbwe!App"),
+                Some("ms-resource:AppDisplayName"),
+                false,
+            ),
+            StoreItemDecision::InvalidDisplayName
+        );
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.SystemComp_8wekyb3d8bbwe!App"),
+                Some("@{Microsoft.SystemComp_1.0.0.0_x64__8wekyb3d8bbwe?ms-resource://Pkg/Name}"),
+                false,
+            ),
+            StoreItemDecision::InvalidDisplayName
+        );
+        assert_eq!(
+            classify_store_item(
+                Some("Microsoft.SystemComp_8wekyb3d8bbwe!App"),
+                Some("Microsoft.SystemComp_8wekyb3d8bbwe!App"),
+                false,
+            ),
+            StoreItemDecision::InvalidDisplayName
+        );
+    }
+
+    #[test]
+    fn store_alternate_names_expose_clean_english_tokens_without_noise() {
+        assert_eq!(
+            store_alternate_names("计算器", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            vec!["WindowsCalculator".to_owned(), "Calculator".to_owned()]
+        );
+        assert_eq!(
+            store_alternate_names("终端", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            vec!["WindowsTerminal".to_owned(), "Terminal".to_owned()]
+        );
+        assert_eq!(
+            store_alternate_names("ChatGPT", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT"),
+            vec!["ChatGPT-Desktop".to_owned()]
+        );
+        assert_eq!(
+            store_alternate_names("Spotify", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            vec!["SpotifyMusic".to_owned()]
+        );
+        let generic = store_alternate_names("商店应用", "Microsoft.App_8wekyb3d8bbwe!AppX1234abcd");
+        assert!(generic.is_empty(), "噪声词不应加入备用名: {generic:?}");
     }
 
     #[test]

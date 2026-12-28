@@ -1632,6 +1632,115 @@ fn shelf_file_is_not_repeated_in_the_file_group() {
     assert_eq!(shelf_folder.location, "收纳 \u{00B7} 单片机");
 }
 
+#[test]
+fn dispatch_refresh_report_and_store_icon_key_match_wall_and_search() {
+    use lanwork_core::apps::{
+        AppEntry, AppHit, AppSource, LaunchTarget, RefreshReport, SourceError, WallEntry,
+        format_refresh_feedback,
+    };
+    use lanwork_core::dispatch::icon_of;
+    use std::time::Duration;
+
+    struct StoreStub {
+        entry: AppEntry,
+        report: RefreshReport,
+        on_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl AppLookup for StoreStub {
+        fn query(&mut self, text: &str) -> Vec<AppHit> {
+            if self.entry.name.contains(text.trim()) {
+                vec![AppHit {
+                    entry: self.entry.clone(),
+                    kind: HitKind::Exact,
+                    score: 3,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn wall(&mut self, filter: &str) -> Vec<WallEntry> {
+            if filter.trim().is_empty() || self.entry.name.contains(filter.trim()) {
+                vec![WallEntry {
+                    entry: self.entry.clone(),
+                    kind: (!filter.trim().is_empty()).then_some(HitKind::Exact),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn refresh_all_report(&mut self) -> Result<RefreshReport, String> {
+            if let Some(callback) = &self.on_changed {
+                callback();
+            }
+            Ok(self.report.clone())
+        }
+
+        fn set_on_apps_changed(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+            self.on_changed = Some(callback);
+        }
+    }
+
+    let calc = AppEntry {
+        name: "计算器".into(),
+        source: AppSource::Store,
+        target: LaunchTarget::Aumid {
+            aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+        },
+        icon_path: None,
+        icon_index: 0,
+        source_path: None,
+        alternate_names: vec!["Calculator".into()],
+    };
+    let report = RefreshReport {
+        entry_count: 1,
+        errors: vec![SourceError {
+            source: AppSource::Store,
+            message: "模拟失败".into(),
+        }],
+        cache_saved: true,
+        cache_error: None,
+        elapsed: Duration::from_millis(5),
+    };
+    let (_temp, store) = open_store();
+    let (files, _) = script(file_result(FileSource::Everything, Vec::new()));
+    let (dispatch, _, _) = ready(
+        store,
+        StoreStub {
+            entry: calc.clone(),
+            report,
+            on_changed: None,
+        },
+        files,
+    );
+    let notified = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&notified);
+    dispatch.set_on_apps_changed(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let got = dispatch.refresh_apps_report().unwrap();
+    assert_eq!(notified.load(Ordering::SeqCst), 1);
+    let feedback = format_refresh_feedback(&Ok(got));
+    assert!(feedback.is_error);
+    assert!(feedback.status.contains("商店应用"));
+    assert!(feedback.status.contains("已保留上次结果"));
+
+    let wall = dispatch.wall_apps("");
+    assert_eq!(wall.len(), 1);
+    let search = dispatch.submit(Surface::SearchBar, "计算器").unwrap();
+    let app_row = results(&search)
+        .find(|row| row.group == SearchGroup::Application)
+        .expect("store app row");
+    assert_eq!(app_row.icon, icon_of(&wall[0].entry));
+    assert_eq!(
+        app_row.icon.as_ref().map(|k| k.path.as_str()),
+        Some(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    );
+}
+
 fn write_todo(store: &Store, id: &str, body: &str) {
     let path = store.document_path(&DocumentId::Todo(id.into())).unwrap();
     std::fs::write(path, body).unwrap();

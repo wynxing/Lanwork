@@ -42,6 +42,26 @@ impl AppSource {
         Self::Portable,
         Self::Alias,
     ];
+
+    pub(crate) const SYSTEM: [Self; 4] = [Self::StartMenu, Self::AppPaths, Self::Path, Self::Store];
+
+    /// 面向用户的可启动应用来源：进入应用墙，不把 PATH 命令和只来自 App Paths 的条目铺满墙。
+    #[must_use]
+    pub const fn is_wall_source(self) -> bool {
+        matches!(self, Self::StartMenu | Self::Store | Self::Portable)
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::StartMenu => "开始菜单",
+            Self::AppPaths => "App Paths",
+            Self::Path => "PATH",
+            Self::Store => "商店应用",
+            Self::Portable => "便携应用",
+            Self::Alias => "别名",
+        }
+    }
 }
 
 /// 启动目标。路径目标保留参数和工作目录，交给 `ShellExecuteExW`。
@@ -115,6 +135,9 @@ pub fn dedupe_entries(groups: &[&[AppEntry]]) -> Vec<AppEntry> {
                 let kept_is_portable = out[index].source == AppSource::Portable;
                 if entry.source == AppSource::Portable && !kept_is_portable {
                     adopt_user_name(&mut out[index], entry);
+                    if matches!(out[index].source, AppSource::AppPaths | AppSource::Path) {
+                        out[index].source = AppSource::Portable;
+                    }
                 } else if matches!(entry.source, AppSource::Portable | AppSource::Alias) {
                     merge_alternates(&mut out[index], entry);
                 }

@@ -1,16 +1,25 @@
 //! `shell:AppsFolder` 里打包应用的 AUMID。显示名用 Shell 的普通显示名。
 //! 同一文件夹里的桌面应用来自开始菜单快捷方式，由开始菜单来源收录，这里跳过。
+//! 同时跳过隐藏属性项、缺少有效显示名或仅剩未解析 `ms-resource:` 的系统组件。
 
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemServices::{SFGAO_HIDDEN, SFGAO_NONENUMERATED};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{GUID, Interface, PWSTR, w};
 
 use super::comutil;
-use crate::apps::rules::is_package_aumid;
+use crate::apps::rules::{StoreItemDecision, classify_store_item, store_alternate_names};
 use crate::apps::{AppEntry, AppSource, LaunchTarget};
+
+/// `PKEY_AppUserModel_ID`。
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
 
 pub(crate) fn read_store() -> Result<Vec<AppEntry>, String> {
     comutil::ensure_com()?;
@@ -39,6 +48,62 @@ pub(crate) fn read_store() -> Result<Vec<AppEntry>, String> {
     Ok(entries)
 }
 
+/// 枚举 `shell:AppsFolder` 并返回逐项分类统计，供 Windows 实测与回归验证排查漏项。
+#[cfg(test)]
+pub(crate) struct AppsFolderAudit {
+    pub total: usize,
+    pub accepted: Vec<AppEntry>,
+    pub missing_aumid: usize,
+    pub hidden: usize,
+    pub not_package_aumid: usize,
+    pub invalid_display_name: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn audit_apps_folder() -> Result<AppsFolderAudit, String> {
+    comutil::ensure_com()?;
+    let root: IShellItem = unsafe { SHCreateItemFromParsingName(w!("shell:AppsFolder"), None) }
+        .map_err(|err| format!("商店应用文件夹打不开: {err}"))?;
+    let enumerator: IEnumShellItems = unsafe { root.BindToHandler(None, &BHID_EnumItems) }
+        .map_err(|err| format!("商店应用枚举失败: {err}"))?;
+    let mut audit = AppsFolderAudit {
+        total: 0,
+        accepted: Vec::new(),
+        missing_aumid: 0,
+        hidden: 0,
+        not_package_aumid: 0,
+        invalid_display_name: 0,
+    };
+    loop {
+        let mut fetched = 0u32;
+        let mut items = [None];
+        let next = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+        match next {
+            Err(err) => return Err(format!("商店应用枚举中断: {err}")),
+            Ok(()) if fetched == 0 => break,
+            Ok(()) => {
+                let Some(item) = items[0].take() else {
+                    continue;
+                };
+                audit.total += 1;
+                let (decision, entry) = inspect_item(&item);
+                match decision {
+                    StoreItemDecision::Accepted => {
+                        if let Some(entry) = entry {
+                            audit.accepted.push(entry);
+                        }
+                    }
+                    StoreItemDecision::MissingAumid => audit.missing_aumid += 1,
+                    StoreItemDecision::Hidden => audit.hidden += 1,
+                    StoreItemDecision::NotPackageAumid => audit.not_package_aumid += 1,
+                    StoreItemDecision::InvalidDisplayName => audit.invalid_display_name += 1,
+                }
+            }
+        }
+    }
+    Ok(audit)
+}
+
 /// `Next` 的一次结果。中途的错误必须整次失败，不能把已经拿到的条目当成完整结果。
 enum ShellNext<T> {
     Item(T),
@@ -60,24 +125,54 @@ fn push_store_item<T>(
 }
 
 fn read_item(item: &IShellItem) -> Option<AppEntry> {
-    let aumid = display_name(item, SIGDN_PARENTRELATIVEPARSING)?;
-    let aumid = aumid.trim().to_owned();
-    if !is_package_aumid(&aumid) {
-        return None;
+    inspect_item(item).1
+}
+
+fn inspect_item(item: &IShellItem) -> (StoreItemDecision, Option<AppEntry>) {
+    let aumid = display_name(item, SIGDN_PARENTRELATIVEPARSING).or_else(|| property_aumid(item));
+    let name = display_name(item, SIGDN_NORMALDISPLAY);
+    let hidden = is_hidden_item(item);
+    let decision = classify_store_item(aumid.as_deref(), name.as_deref(), hidden);
+    if decision != StoreItemDecision::Accepted {
+        return (decision, None);
     }
-    let name = display_name(item, SIGDN_NORMALDISPLAY)
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| aumid.clone());
-    Some(AppEntry {
-        name,
-        source: AppSource::Store,
-        target: LaunchTarget::Aumid { aumid },
-        icon_path: None,
-        icon_index: 0,
-        source_path: None,
-        alternate_names: Vec::new(),
-    })
+    let aumid = aumid.expect("checked by classify_store_item");
+    let name = name.expect("checked by classify_store_item");
+    let alternate_names = store_alternate_names(&name, &aumid);
+    (
+        StoreItemDecision::Accepted,
+        Some(AppEntry {
+            name,
+            source: AppSource::Store,
+            target: LaunchTarget::Aumid { aumid },
+            icon_path: None,
+            icon_index: 0,
+            source_path: None,
+            alternate_names,
+        }),
+    )
+}
+
+fn is_hidden_item(item: &IShellItem) -> bool {
+    let mask = SFGAO_HIDDEN | SFGAO_NONENUMERATED;
+    // SAFETY: GetAttributes 只读 Shell 项属性位，不分配内存。
+    match unsafe { item.GetAttributes(mask) } {
+        Ok(flags) => (flags & mask).0 != 0,
+        Err(_) => false,
+    }
+}
+
+fn property_aumid(item: &IShellItem) -> Option<String> {
+    let item2: IShellItem2 = item.cast().ok()?;
+    // SAFETY: PKEY_APP_USER_MODEL_ID 为静态常量；返回的 PWSTR 由 take_pwstr 释放。
+    let raw = unsafe { item2.GetString(&PKEY_APP_USER_MODEL_ID) }.ok()?;
+    let text = take_pwstr(raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn display_name(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {

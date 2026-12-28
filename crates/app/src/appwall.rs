@@ -1,6 +1,7 @@
 //! 应用墙：搜索条右侧按钮打开的全屏本机应用网格。
 //!
-//! 列表来自 [`Dispatch::wall_apps`]，只含开始菜单来源里未隐藏的条目。
+//! 列表来自 [`Dispatch::wall_apps`]，涵盖面向用户的可启动来源（开始菜单、商店应用与便携应用）
+//! 中未隐藏的条目，不把 PATH 命令铺满应用墙。
 //! 打开时搜索条窗口隐藏，应用墙按钮随这扇窗口离开屏幕。墙上空白处的点击留在墙上。
 //! 右键菜单和启动与搜索条的应用结果共用 `app_menu` 和 Shell。
 
@@ -12,7 +13,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lanwork_core::apps::{AppEntry, LaunchError, PreparedUninstall, RemovalPlan};
+use lanwork_core::apps::{
+    AppEntry, LaunchError, PreparedUninstall, RefreshReport, RemovalPlan, format_refresh_feedback,
+};
 use lanwork_core::dispatch::{
     Dispatch, ICON_CACHE_ITEMS, IconCache, IconKey, PreloadLoad, RgbaImage, UserBatch, icon_of,
     load_preload, load_preload_disk,
@@ -104,6 +107,7 @@ pub(crate) fn install(ui: AppWall, dispatch: Arc<Dispatch>, store: lanwork_core:
     ui.on_view_changed(|scroll, viewport| {
         with_wall(move |wall| wall.view_changed(scroll, viewport));
     });
+    ui.on_refresh_requested(|| with_wall(Wall::refresh_apps));
 
     ui.window().on_winit_window_event(|_, event| {
         if matches!(event, winit::event::WindowEvent::Focused(false)) {
@@ -149,8 +153,8 @@ pub(crate) fn install(ui: AppWall, dispatch: Arc<Dispatch>, store: lanwork_core:
             dark: false,
             hwnd_ready: false,
             launching: false,
-            menu_index: None,
-            app_plan: None,
+            refreshing: false,
+            menu_target: None,
             removal: None,
             removal_lines,
             notice: None,
@@ -273,8 +277,8 @@ struct Wall {
     dark: bool,
     hwnd_ready: bool,
     launching: bool,
-    menu_index: Option<usize>,
-    app_plan: Option<RemovalPlan>,
+    refreshing: bool,
+    menu_target: Option<(AppEntry, RemovalPlan)>,
     removal: Option<RemovalDialog>,
     removal_lines: Rc<VecModel<RemovalLine>>,
     notice: Option<String>,
@@ -449,7 +453,12 @@ impl Wall {
     }
 
     fn publish(&mut self, entries: Vec<lanwork_core::apps::WallEntry>) {
-        self.entries = entries;
+        crate::app_refresh::replace_wall_entries(
+            &self.ui,
+            &mut self.menu_target,
+            &mut self.entries,
+            entries,
+        );
         let live: HashSet<IconKey> = self
             .entries
             .iter()
@@ -523,6 +532,63 @@ impl Wall {
         self.notice = Some(message.into());
         self.notice_critical = critical;
         self.push_notice();
+    }
+
+    fn refresh_apps(&mut self) {
+        if !self.open || self.refreshing || self.launching || self.removal.is_some() {
+            return;
+        }
+        self.close_menu();
+        self.refreshing = true;
+        self.ui.set_refreshing(true);
+        self.show_notice("正在刷新", false);
+        let dispatch = Arc::clone(&self.dispatch);
+        let store = self.store.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lanwork-apps-refresh".into())
+            .spawn(move || {
+                let result = dispatch.refresh_apps_report();
+                if let Err(err) = slint::invoke_from_event_loop(move || {
+                    with_wall(move |wall| wall.finish_refresh(result));
+                }) {
+                    store.log_warn(&format!("应用墙刷新结果没有交回界面：{err}"));
+                }
+            });
+        if let Err(err) = spawned {
+            self.refreshing = false;
+            self.ui.set_refreshing(false);
+            self.store.log_warn(&format!("应用墙刷新没有启动：{err}"));
+            self.show_notice("刷新没有启动", true);
+        }
+    }
+
+    fn finish_refresh(&mut self, result: Result<RefreshReport, String>) {
+        self.refreshing = false;
+        self.ui.set_refreshing(false);
+        match &result {
+            Ok(report) => {
+                for err in &report.errors {
+                    self.store.log_warn(&format!(
+                        "应用墙刷新：{}失败：{}",
+                        err.source.display_name(),
+                        err.message
+                    ));
+                }
+                if let Some(cache_error) = &report.cache_error {
+                    self.store
+                        .log_warn(&format!("应用墙刷新：缓存未保存：{cache_error}"));
+                }
+            }
+            Err(message) => {
+                self.store.log_warn(&format!("应用墙刷新失败：{message}"));
+            }
+        }
+        let feedback = format_refresh_feedback(&result);
+        // 列表只由索引发布回调更新，避免完成通知再关闭刚打开的新菜单。
+        if !self.open {
+            return;
+        }
+        self.show_notice(feedback.status, feedback.is_error);
     }
 
     fn view_changed(&mut self, scroll: f32, viewport: f32) {
@@ -643,7 +709,7 @@ impl Wall {
             self.store.log_warn(&format!("读取卸载登记失败：{message}"));
         }
         let menu = app_menu_with(&self.entries[index].entry, &plan);
-        self.app_plan = Some(plan);
+        self.menu_target = Some((self.entries[index].entry.clone(), plan));
         let items: Vec<BarMenuItem> = menu
             .into_iter()
             .map(|item| BarMenuItem {
@@ -652,7 +718,6 @@ impl Wall {
                 enabled: item.enabled,
             })
             .collect();
-        self.menu_index = Some(index);
         self.ui.set_menu_items(ModelRc::new(VecModel::from(items)));
         self.ui.set_menu_anchor_x(x);
         self.ui.set_menu_anchor_y(y);
@@ -692,27 +757,22 @@ impl Wall {
         if self.launching {
             return;
         }
-        let Some(index) = self.menu_index else {
+        // 菜单命令和卸载计划取自同一份快照，绝不按旧下标查询新列表。
+        let Some((entry, plan)) = self.menu_target.as_ref() else {
             return;
         };
-        let Some(entry) = self.entries.get(index) else {
-            self.close_menu();
+        let Some(command) = app_menu_command_with(entry, plan, action) else {
             return;
         };
-        let plan = self
-            .app_plan
-            .clone()
-            .unwrap_or_else(|| removal::plan_for(&entry.entry).0);
-        let Some(command) = app_menu_command_with(&entry.entry, &plan, action) else {
+        let Some((entry, plan)) = self.menu_target.take() else {
             return;
         };
-        let entry = entry.entry.clone();
-        self.close_menu();
+        self.ui.set_menu_open(false);
         match command {
             lanwork_core::shell::RowAction::HideApp { key } => self.hide_entry(&key),
             lanwork_core::shell::RowAction::CleanStartMenu { path } => self.begin_clean(path),
             lanwork_core::shell::RowAction::UninstallApp => {
-                if let Some(prepared) = plan.uninstall.clone() {
+                if let Some(prepared) = plan.uninstall {
                     self.begin_uninstall(entry, prepared);
                 }
             }
@@ -721,8 +781,7 @@ impl Wall {
     }
 
     fn close_menu(&mut self) {
-        self.menu_index = None;
-        self.app_plan = None;
+        self.menu_target = None;
         self.ui.set_menu_open(false);
     }
 

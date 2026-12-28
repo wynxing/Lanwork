@@ -81,4 +81,24 @@ impl SourceEnumerator for WindowsSources {
         let _ = comutil::ensure_com();
         start_menu::watch_directories(self.extra.as_deref())
     }
+
+    fn watch_shallow_directories(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let root = PathBuf::from(local);
+            let packages = root.join("Packages");
+            if packages.is_dir() {
+                dirs.push(packages);
+            }
+            let aliases = root.join("Microsoft").join("WindowsApps");
+            if aliases.is_dir() {
+                dirs.push(aliases);
+            }
+        }
+        dirs
+    }
+
+    fn watch_system_registry(&self) -> bool {
+        true
+    }
 }
