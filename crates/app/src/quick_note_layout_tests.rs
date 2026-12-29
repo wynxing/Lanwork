@@ -251,6 +251,113 @@ fn shelf_note_ref_open_folder_button_is_disabled_and_ignores_clicks() {
     );
 }
 
+#[test]
+fn search_bar_swallows_repeat_for_return_escape_and_alt_digits_and_keeps_arrows_and_fresh_press() {
+    use slint::platform::Key;
+
+    let (ui, _window) = setup_bar(false, 680, 240);
+    let entered = Rc::new(Cell::new(0usize));
+    let escaped = Rc::new(Cell::new(0usize));
+    let moved = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let menu_shortcuts = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let shortcuts = Rc::new(RefCell::new(Vec::<i32>::new()));
+    {
+        let entered = Rc::clone(&entered);
+        ui.on_enter(move |_, _, _, _| entered.set(entered.get() + 1));
+    }
+    {
+        let escaped = Rc::clone(&escaped);
+        ui.on_escape(move || escaped.set(escaped.get() + 1));
+    }
+    {
+        let moved = Rc::clone(&moved);
+        ui.on_move_selection(move |down| moved.borrow_mut().push(down));
+    }
+    {
+        let menu_shortcuts = Rc::clone(&menu_shortcuts);
+        ui.on_menu_shortcut(move |d| menu_shortcuts.borrow_mut().push(d));
+    }
+    {
+        let shortcuts = Rc::clone(&shortcuts);
+        ui.on_shortcut(move |d| shortcuts.borrow_mut().push(d));
+    }
+
+    ui.invoke_focus_input();
+    ui.set_text("/note 会议纪要".into());
+    ui.set_capture_active(true);
+    ui.set_capture_title("会议纪要".into());
+    ui.set_capture_submittable(true);
+    ui.set_status(NOTE_FLOAT_FAILED.into());
+    ui.set_status_is_error(true);
+    slint::platform::update_timers_and_animations();
+
+    let send_press = |text: SharedString| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text });
+    };
+    let send_repeat = |text: SharedString| {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text });
+    };
+    let send_release = |text: SharedString| {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    };
+
+    // Return：首次触发，长按重复忽略，松手再按触发一次（避免保存/悬浮失败下连续创建或重试）。
+    let ret: SharedString = Key::Return.into();
+    send_press(ret.clone());
+    send_repeat(ret.clone());
+    send_repeat(ret.clone());
+    assert_eq!(entered.get(), 1, "长按 Return 重复不应重复提交");
+    send_release(ret.clone());
+    send_press(ret.clone());
+    assert_eq!(entered.get(), 2, "松手后重新按下 Return 应允许重试");
+
+    // 菜单打开时 Esc：首次仅关菜单，长按重复不级联触发 escape()；松手再按才触发 escape()。
+    ui.set_capture_active(false);
+    ui.set_menu_items(ModelRc::new(VecModel::from(to_bar_menu(true, true))));
+    ui.set_menu_open(true);
+    slint::platform::update_timers_and_animations();
+    let esc: SharedString = Key::Escape.into();
+    send_press(esc.clone());
+    assert!(!ui.get_menu_open());
+    assert_eq!(escaped.get(), 0);
+    send_repeat(esc.clone());
+    send_repeat(esc.clone());
+    assert_eq!(escaped.get(), 0, "按住 Esc 关菜单后重复不得误清/误收起");
+    send_release(esc.clone());
+    send_press(esc.clone());
+    assert_eq!(escaped.get(), 1, "松手后重新按下 Esc 应正常触发");
+
+    // Alt+数字：菜单态与搜索态都拦截重复，避免误触下一层。
+    let alt: SharedString = Key::Alt.into();
+    let two: SharedString = "2".into();
+    ui.set_menu_open(true);
+    send_press(alt.clone());
+    send_press(two.clone());
+    send_repeat(two.clone());
+    send_release(two.clone());
+    assert_eq!(*menu_shortcuts.borrow(), vec![2]);
+    assert!(shortcuts.borrow().is_empty());
+    ui.set_menu_open(false);
+    send_press(two.clone());
+    send_repeat(two.clone());
+    send_release(two.clone());
+    send_release(alt.clone());
+    assert_eq!(*shortcuts.borrow(), vec![2]);
+
+    // 方向键连发保留。
+    let down: SharedString = Key::DownArrow.into();
+    let up: SharedString = Key::UpArrow.into();
+    send_press(down.clone());
+    send_repeat(down.clone());
+    send_release(down.clone());
+    send_press(up.clone());
+    send_repeat(up.clone());
+    send_release(up.clone());
+    assert_eq!(*moved.borrow(), vec![true, true, false, false]);
+}
+
 /// 生成 #212 的实际 Slint 软件渲染截图（PPM）。默认忽略，避免测试写盘。
 /// `LANWORK_212_SHOTS=/tmp/lanwork-212-shots cargo test --bin lanwork quick_note_layout_tests::quick_note_shots -- --ignored --exact`
 #[test]

@@ -2341,7 +2341,9 @@ pub(crate) fn receive_web_icons(icons: Vec<(String, RgbaImage)>) {
         for (url, image) in icons {
             bar.web_icons.insert(url, to_image(&image));
         }
-        bar.push_rows();
+        if bar.phase != ViewPhase::Capture {
+            bar.push_rows();
+        }
     });
 }
 

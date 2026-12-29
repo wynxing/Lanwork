@@ -328,6 +328,9 @@ export component SearchBar inherits Window {
                 if self.preedit-text != "" {
                     return reject;
                 }
+                if (event.text == Key.Return || event.text == Key.Escape) && event.repeat {
+                    return accept;
+                }
                 if root.removal-open {
                     if root.removal-busy {
                         return accept;
@@ -382,6 +385,9 @@ export component SearchBar inherits Window {
                 if event.modifiers.alt && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.meta
                     && event.text.character-count == 1 && event.text.is-float()
                     && event.text.to-float() >= 1 && event.text.to-float() <= 9 {
+                    if event.repeat {
+                        return accept;
+                    }
                     if root.menu-open {
                         root.menu-shortcut(round(event.text.to-float()));
                     } else {
@@ -414,6 +420,9 @@ export component SearchBar inherits Window {
         }
 
         key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " " || event.text == Key.Escape) && event.repeat {
+                return accept;
+            }
             if event.text == Key.Return || event.text == " " {
                 root.toggle-wall();
                 return accept;
