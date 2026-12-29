@@ -41,7 +41,7 @@ pub use store::{
     StorePaths, WriteReceipt,
 };
 
-pub(crate) use atomic::atomic_write;
+pub(crate) use atomic::{atomic_write, atomic_write_new};
 pub(crate) use fsutil::{
     DirEntry as FsDirEntry, create_dir_all as fs_create_dir_all, exists as fs_exists,
     file_len as fs_file_len, read as fs_read, read_dir as fs_read_dir,

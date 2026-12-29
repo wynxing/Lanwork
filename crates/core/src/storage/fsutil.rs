@@ -174,7 +174,7 @@ fn windows_extended(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn windows_move(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+pub(crate) fn windows_move(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
