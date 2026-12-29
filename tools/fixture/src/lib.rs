@@ -1,8 +1,8 @@
 //! 在隔离目录生成性能测量用的固定数据。
 //!
 //! 规模默认值来自 architecture.md「性能测量」。清单个数协议没有写，默认 20 是夹具参数。
-//! JSON 带 `schemaVersion` 1。待办、便签和收纳的字段还不是 architecture.md 的 `ExampleDocument`，按 #11、#12、#13、#14 已经列出的模型来写。
-//! 那些 issue 落地后如果改了字段，夹具要跟着改。
+//! JSON 带 `schemaVersion` 1，字段与 `lanwork-core` 的待办、便签和收纳模型保持一致
+//! （时间戳为 UTC Unix 毫秒，排序字段为 `order`，来源清单为 `originListId`，收纳关联为 `todoIds`）。
 
 mod lnk;
 
@@ -22,7 +22,8 @@ pub const PROTOCOL_REFS: usize = 1_000;
 pub const PROTOCOL_SHORTCUTS: usize = 5_000;
 /// 协议只规定待办条数，没有规定清单个数。
 pub const DEFAULT_LISTS: usize = 20;
-const FIXTURE_TIME: &str = "2026-01-01T00:00:00Z";
+/// 固定为 `2026-01-01T00:00:00Z` 的 UTC Unix 毫秒，确保生成结果可重复。
+const FIXTURE_TIME_MS: i64 = 1_767_225_600_000;
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug)]
@@ -229,7 +230,7 @@ fn write_todos(data_dir: &Path, todos: usize, lists: usize) -> Result<(), ToolEr
                 id: format!("todo-{todo_number:0todo_width$}"),
                 title: format!("待办 {todo_number:0todo_width$}"),
                 completed: false,
-                sort: u32::try_from(offset).unwrap_or(u32::MAX),
+                order: i64::try_from(offset).unwrap_or(i64::MAX),
                 due: None,
                 remind_at: None,
                 recurrence: None,
@@ -237,8 +238,9 @@ fn write_todos(data_dir: &Path, todos: usize, lists: usize) -> Result<(), ToolEr
                 current: false,
                 current_since: None,
                 deleted_at: None,
-                original_list_id: None,
+                origin_list_id: None,
                 moved_at: None,
+                revision: 0,
             });
         }
         next_todo += count;
@@ -249,7 +251,7 @@ fn write_todos(data_dir: &Path, todos: usize, lists: usize) -> Result<(), ToolEr
                 id,
                 name,
                 kind,
-                sort: u32::try_from(index).unwrap_or(u32::MAX),
+                order: i64::try_from(index).unwrap_or(i64::MAX),
                 items,
             },
         )?;
@@ -273,8 +275,8 @@ fn write_notes(data_dir: &Path, notes: usize, note_bytes: usize) -> Result<(), T
                 body: note_body(number, note_bytes),
                 tags: Vec::new(),
                 pinned: false,
-                created_at: FIXTURE_TIME.to_string(),
-                updated_at: FIXTURE_TIME.to_string(),
+                created_at: FIXTURE_TIME_MS,
+                updated_at: FIXTURE_TIME_MS,
                 deleted_at: None,
                 revision: 1,
             },
@@ -306,7 +308,7 @@ fn write_shelves(
                 path: path.to_string_lossy().into_owned(),
                 name: file_name,
                 folder: false,
-                added_at: FIXTURE_TIME.to_string(),
+                added_at: FIXTURE_TIME_MS,
             });
         }
         next_ref += count;
@@ -316,8 +318,8 @@ fn write_shelves(
                 schema_version: SCHEMA_VERSION,
                 id,
                 name: format!("分组 {number}"),
-                sort: u32::try_from(index).unwrap_or(u32::MAX),
-                todo_id: None,
+                order: i64::try_from(index).unwrap_or(i64::MAX),
+                todo_ids: Vec::new(),
                 refs: items,
             },
         )?;
@@ -457,7 +459,7 @@ struct TodoList {
     id: String,
     name: String,
     kind: &'static str,
-    sort: u32,
+    order: i64,
     items: Vec<TodoItem>,
 }
 
@@ -467,16 +469,25 @@ struct TodoItem {
     id: String,
     title: String,
     completed: bool,
-    sort: u32,
+    order: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remind_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     recurrence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
     current: bool,
-    current_since: Option<String>,
-    deleted_at: Option<String>,
-    original_list_id: Option<String>,
-    moved_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_since: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_list_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_at: Option<i64>,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -488,9 +499,10 @@ struct Note {
     body: String,
     tags: Vec<String>,
     pinned: bool,
-    created_at: String,
-    updated_at: String,
-    deleted_at: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_at: Option<i64>,
     revision: u64,
 }
 
@@ -500,8 +512,9 @@ struct Shelf {
     schema_version: u32,
     id: String,
     name: String,
-    sort: u32,
-    todo_id: Option<String>,
+    order: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    todo_ids: Vec<String>,
     refs: Vec<ShelfRef>,
 }
 
@@ -511,7 +524,7 @@ struct ShelfRef {
     path: String,
     name: String,
     folder: bool,
-    added_at: String,
+    added_at: i64,
 }
 
 #[cfg(test)]
@@ -590,8 +603,15 @@ mod tests {
         assert_eq!(list_one["schemaVersion"], 1);
         assert_eq!(list_one["kind"], "inbox");
         assert_eq!(list_one["name"], "收件箱");
+        assert_eq!(list_one["order"], 0);
+        assert!(list_one.get("sort").is_none());
         assert_eq!(list_one["items"].as_array().unwrap().len(), 3);
         assert_eq!(list_one["items"][0]["completed"], false);
+        assert_eq!(list_one["items"][0]["order"], 0);
+        assert_eq!(list_one["items"][1]["order"], 1);
+        assert_eq!(list_one["items"][0]["revision"], 0);
+        assert!(list_one["items"][0].get("sort").is_none());
+        assert!(list_one["items"][0].get("originalListId").is_none());
         assert!(list_one["items"][0]["deletedAt"].is_null());
 
         let list_two: serde_json::Value = serde_json::from_str(
@@ -599,6 +619,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_two["kind"], "normal");
+        assert_eq!(list_two["order"], 1);
+        assert!(list_two.get("sort").is_none());
         assert_eq!(list_two["items"].as_array().unwrap().len(), 2);
 
         let note: serde_json::Value = serde_json::from_str(
@@ -608,6 +630,8 @@ mod tests {
         let body = note["body"].as_str().unwrap();
         assert_eq!(body.len(), 32);
         assert!(body.is_ascii());
+        assert_eq!(note["createdAt"], FIXTURE_TIME_MS);
+        assert_eq!(note["updatedAt"], FIXTURE_TIME_MS);
         assert_eq!(note["revision"], 1);
         assert!(note["deletedAt"].is_null());
 
@@ -615,14 +639,18 @@ mod tests {
             &fs::read_to_string(report.data_dir.join("shelves/shelf-0001.json")).unwrap(),
         )
         .unwrap();
+        assert_eq!(shelf["order"], 0);
+        assert!(shelf.get("sort").is_none());
+        assert!(shelf.get("todoId").is_none());
+        assert!(shelf.get("todoIds").is_none());
         assert_eq!(shelf["refs"].as_array().unwrap().len(), 2);
-        assert!(shelf["todoId"].is_null());
         for item in shelf["refs"].as_array().unwrap() {
             let path = PathBuf::from(item["path"].as_str().unwrap());
             assert!(path.is_absolute());
             assert!(path.starts_with(&report.files_dir));
             assert!(path.is_file());
             assert_eq!(item["folder"], false);
+            assert_eq!(item["addedAt"], FIXTURE_TIME_MS);
         }
 
         let link_path = report.shortcuts_dir.join("App 0001.lnk");
