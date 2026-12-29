@@ -1034,7 +1034,7 @@ impl Bar {
                     enabled: item.enabled,
                 })
                 .collect();
-            let shown: Vec<BarMenuItem> = items
+            let mut shown: Vec<BarMenuItem> = items
                 .into_iter()
                 .map(|item| BarMenuItem {
                     label: item.label.into(),
@@ -1042,6 +1042,27 @@ impl Bar {
                     enabled: item.enabled,
                 })
                 .collect();
+            let key = lanwork_core::apps::launch_key(&entry.target);
+            let custom = self
+                .dispatch
+                .app_catalog()
+                .portable
+                .iter()
+                .any(|e| lanwork_core::apps::launch_key(&e.target) == key);
+            for (remove, label) in [(false, "设置别名"), (true, "移除自定义入口")] {
+                if remove && !custom {
+                    continue;
+                }
+                self.menu_commands.push(MenuCommand {
+                    action: MenuAction::EditApp { remove },
+                    enabled: true,
+                });
+                shown.push(BarMenuItem {
+                    label: label.into(),
+                    hint: format!("Alt+{}", shown.len() + 1).into(),
+                    enabled: true,
+                });
+            }
             self.show_menu(shown, x, y);
             return;
         }
@@ -1096,6 +1117,23 @@ impl Bar {
         }
         match command.action {
             MenuAction::Result(action) => self.run_result(action),
+            MenuAction::EditApp { remove } => {
+                if let Some(RowDetail::App(hit)) = self
+                    .menu_row
+                    .and_then(|i| self.results.get(i))
+                    .map(|row| &row.detail)
+                {
+                    let entry = hit.entry.clone();
+                    self.hide();
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        crate::panel::show(Some(lanwork_core::panel::PanelTab::Settings));
+                        crate::panel::with_settings(move |page, ui| {
+                            page.edit_result(ui, entry, remove)
+                        });
+                    });
+                }
+                false
+            }
             MenuAction::Shelf(group_id) => {
                 self.add_to_shelf(group_id);
                 false
@@ -1838,6 +1876,9 @@ struct MenuCommand {
 #[derive(Debug, Clone)]
 enum MenuAction {
     Result(ResultMenuAction),
+    EditApp {
+        remove: bool,
+    },
     /// `None` 表示还没有分组，由服务创建「收纳」。
     Shelf(Option<String>),
 }

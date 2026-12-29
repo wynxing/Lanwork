@@ -746,7 +746,14 @@ fn rebuild(
         });
     }
     let applied = apply_source_results(snapshots, &attempts);
-    let (cache_saved, cache_error) = match cache::save_cache(cache_path, &applied.entries) {
+    // 用户覆盖单独存储。否则重启后移除别名或恢复系统名称会读回已合并的旧值。
+    let system = super::model::dedupe_entries(&[
+        &snapshots.start_menu,
+        &snapshots.app_paths,
+        &snapshots.path,
+        &snapshots.store,
+    ]);
+    let (cache_saved, cache_error) = match cache::save_cache(cache_path, &system) {
         Ok(()) => (true, None),
         Err(message) => (false, Some(message)),
     };
@@ -1127,6 +1134,14 @@ mod tests {
         assert_eq!(index.query("记事本").len(), 1);
         assert!(!index.restore(&key));
         assert!(index.hide("missing").is_err());
+        assert!(!index.query("jsb").is_empty());
+        drop(index);
+        let super::CacheLoad::Loaded(saved) =
+            cache::load_cache_logged(&temp.path().join("apps.json"), None)
+        else {
+            panic!("cache")
+        };
+        assert_eq!(saved, vec![note]);
     }
 
     #[test]

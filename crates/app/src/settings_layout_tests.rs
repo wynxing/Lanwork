@@ -692,3 +692,109 @@ fn external_ai_name_field_and_authorize_button_do_not_overlap() {
     click(&ui, revoke.x + revoke.w / 2.0, revoke.y + revoke.h / 2.0);
     assert_eq!(*revokes.borrow(), [0], "撤销点到第一行");
 }
+
+#[test]
+fn catalog_lists_and_edits_with_two_step_removal() {
+    let (ui, window) = open(false);
+    let data = ui.global::<SettingsPageData>();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let events = requests.clone();
+    data.on_edit_app(move |i, remove| events.borrow_mut().push((i, remove)));
+    data.set_app_names(ModelRc::new(VecModel::from(vec!["工具".into()])));
+    data.set_app_targets(ModelRc::new(VecModel::from(vec!["tool.exe".into()])));
+    open_section(&ui, 4.);
+    pump(&ui, &window);
+    assert_eq!(data.get_section(), 4);
+    click(&ui, 710., 27.);
+    click(&ui, 656., 89.);
+    click(&ui, 720., 89.);
+    assert_eq!(*requests.borrow(), [(-1, false), (0, false), (0, true)]);
+    let commits = Rc::new(Cell::new(0));
+    let events = commits.clone();
+    data.on_save_app(move || events.set(events.get() + 1));
+    data.set_editor(3);
+    pump(&ui, &window);
+    assert_eq!(commits.get(), 0);
+    click(&ui, 720., 530.);
+    assert_eq!(commits.get(), 1);
+    data.set_saving_app(true);
+    click(&ui, 720., 530.);
+    assert_eq!(commits.get(), 1);
+}
+
+#[test]
+#[ignore]
+fn catalog_shots() {
+    let (ui, window) = open(false);
+    let data = ui.global::<SettingsPageData>();
+    let dir = std::env::var("LANWORK_CATALOG_SHOTS").unwrap();
+    ui.set_tab_titles(ModelRc::new(VecModel::from(
+        lanwork_core::panel::PanelTab::ALL
+            .iter()
+            .map(|t| slint::SharedString::from(t.title()))
+            .collect::<Vec<_>>(),
+    )));
+    let paint = |name: &str, w: usize, h: usize| {
+        ui.set_panel_width(w as f32);
+        ui.set_panel_height(h as f32);
+        let size = slint::PhysicalSize::new(w as u32, h as u32);
+        window.set_size(size);
+        ui.window().set_size(size);
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        assert!(window.draw_if_needed(|renderer| {
+            use slint::platform::software_renderer::PremultipliedRgbaColor;
+            let mut buf = vec![PremultipliedRgbaColor::default(); w * h];
+            renderer.render(&mut buf, w);
+            let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for p in buf {
+                bytes.extend_from_slice(&[p.red, p.green, p.blue]);
+            }
+            std::fs::write(format!("{dir}/{name}.ppm"), bytes).unwrap();
+        }));
+    };
+    open_section(&ui, 4.);
+    data.set_app_names(ModelRc::new(VecModel::from(vec![
+        "代码编辑器  ·  code, 编辑".into(),
+        "截图工具  ·  jt".into(),
+        "代码编辑器（临时窗口）".into(),
+    ])));
+    data.set_app_targets(ModelRc::new(VecModel::from(vec![
+        r"D:\Tools\Code\Code.exe".into(),
+        r"D:\Tools\Snip\Snip.exe".into(),
+        r"D:\Tools\Code\Code.exe --new-window".into(),
+    ])));
+    paint("catalog", 760, 500);
+    data.set_editor(1);
+    data.set_editor_title("编辑程序与别名".into());
+    data.set_app_name("代码编辑器".into());
+    data.set_app_path(r"D:\Tools\Code\Code.exe".into());
+    data.set_app_dir(r"D:\Projects".into());
+    data.set_app_alias("code, 编辑".into());
+    ui.set_dark(true);
+    ui.set_solid_color(slint::Color::from_argb_encoded(
+        0xff000000 | lanwork_core::shell::solid_rgb(true),
+    ));
+    paint("editor", 634, 440);
+    ui.hide().unwrap();
+    let wall = crate::AppWall::new().unwrap();
+    let size = slint::PhysicalSize::new(940, 320);
+    window.set_size(size);
+    wall.window().set_size(size);
+    wall.set_history(2);
+    wall.set_tiles(ModelRc::new(VecModel::from(
+        ["代码编辑器", "计算器", "记事本", "截图工具"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| crate::WallTile {
+                name: (*name).into(),
+                x: 42. + i as f32 * 124.,
+                y: 10.,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    )));
+    wall.set_content_height(120.);
+    wall.show().unwrap();
+    paint("recent", 940, 320);
+}

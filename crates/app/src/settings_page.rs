@@ -1,4 +1,4 @@
-//! 面板的设置页。左边四个分类，右边是当前分类。
+//! 面板的设置页。左边五个分类，右边是当前分类。
 //! 常规：开机启动、热角、搜索条热键、主题、网页搜索引擎。
 //! 待办：安静时段、「稍后」天数。数据：当前数据目录、更换并迁移、立即备份、导出和导入。
 //! 其他：关于与更新、外部 AI、隐藏的应用。
@@ -53,7 +53,9 @@ pub(crate) struct SettingsServices {
     pub(crate) apps: Option<Arc<Dispatch>>,
 }
 
+mod catalog;
 pub(crate) struct SettingsPage {
+    editor: catalog::Editor,
     commands: ConfigCommands,
     hotkeys: HotkeyControl,
     store: Store,
@@ -161,7 +163,9 @@ impl SettingsPage {
             unregistered,
             apps,
         } = services;
+        catalog::wire(ui);
         let page = Self {
+            editor: catalog::Editor::default(),
             commands: config,
             hotkeys,
             store,
@@ -198,6 +202,11 @@ impl SettingsPage {
     pub(crate) fn entered(&mut self, ui: &Panel) {
         self.cancel_recording(ui);
         self.push(ui);
+        if ui.global::<SettingsPageData>().get_section() == 4
+            && ui.global::<SettingsPageData>().get_editor() == 0
+        {
+            self.list_programs(ui);
+        }
         self.start_session_refresh();
     }
 
@@ -1059,6 +1068,9 @@ impl SettingsPage {
 
     /// 离开「常规」时放弃正在录入的热键。分类本身不写入配置。
     fn choose_section(&mut self, ui: &Panel, index: i32) {
+        if index == 4 {
+            self.list_programs(ui);
+        }
         if index != 0 {
             self.cancel_recording(ui);
         }

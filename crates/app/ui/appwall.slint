@@ -2,7 +2,7 @@
 
 import { BarMenuItem } from "searchbar.slint";
 import { RemovalLine, RemovalOverlay } from "removal.slint";
-import { Ink, LanworkTheme } from "widgets.slint";
+import { Ink, LanworkTheme, Segments } from "widgets.slint";
 
 export struct WallTile {
     name: string,
@@ -56,7 +56,8 @@ export component AppWall inherits Window {
 
     in-out property <string> text <=> filter.text;
 
-    property <length> filter-band: 84px;
+    in-out property <int> history;
+    property <length> filter-band: 124px;
     property <length> refresh-hit: 40px;
     property <length> refresh-gap: 8px;
     property <length> filter-width: min(560px, max(160px, root.width - 96px - refresh-hit - refresh-gap));
@@ -321,9 +322,22 @@ export component AppWall inherits Window {
         }
     }
 
+    Segments {
+        x: (parent.width - self.width) / 2;
+        y: 76px;
+        c: root.tone;
+        items: ["全部", "常用", "最近使用"];
+        current: root.history;
+        chosen(i) => {
+            root.history = i;
+            root.edited(root.text);
+            root.focus-filter();
+        }
+    }
+
     if has-notice: Text {
         x: filter-field.x;
-        y: 68px;
+        y: 112px;
         width: filter-width + refresh-gap + refresh-hit;
         height: 24px;
         text: notice;
@@ -338,7 +352,7 @@ export component AppWall inherits Window {
         y: grid-y;
         width: parent.width - 96px;
         height: max(0px, parent.height - grid-y);
-        text: "没有应用";
+        text: root.history != 0 && root.text == "" ? "还没有使用记录，可切换到全部" : "没有应用";
         color: ink-secondary;
         font-size: 14px;
         horizontal-alignment: center;

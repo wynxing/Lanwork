@@ -331,7 +331,13 @@ fn wire(ui: &Panel) {
         }
     });
     ui.on_close_panel(|| with_panel(Controller::hide));
-    ui.on_escape(|| with_panel(Controller::hide));
+    ui.on_escape(|| {
+        with_panel(|panel| {
+            if panel.tab != PanelTab::Settings || !panel.settings.cancel_app_editor(&panel.ui) {
+                panel.hide();
+            }
+        })
+    });
     ui.on_drag_window(|| with_panel(Controller::drag));
     ui.on_select_list(|index| with_panel(move |panel| panel.select_list(index)));
     ui.on_select_trash(|| with_panel(|panel| panel.select_view(TodoView::Trash)));

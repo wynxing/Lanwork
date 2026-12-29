@@ -16,7 +16,7 @@ use crate::notes::NoteCommands;
 use crate::search::{
     DISPLAY_LIMIT, FieldRole, Hit, HitKind, OPEN_FILE_LABEL, OPEN_WEBSITE_LABEL,
     PATH_UNAVAILABLE_LABEL, PathRead, READ_TIMEOUT_LABEL, RankedGroup, SearchGroup,
-    WebSearchEngine, allocate_display, classify_prefix, load_system, looks_like_local_path,
+    WebSearchEngine, classify_prefix, hit_kind_rank, load_system, looks_like_local_path,
     open_folder_label, open_website, present, rank_hits,
 };
 use crate::shelves::{ShelfCommands, normalize_path, normalize_web_url};
@@ -236,6 +236,7 @@ pub struct Dispatch {
 }
 
 struct Inner {
+    usage: Arc<UsageHandle>,
     todos: TodoCommands,
     notes: NoteCommands,
     shelves: Option<ShelfCommands>,
@@ -252,10 +253,11 @@ struct Inner {
 enum Mode {
     Empty,
     Capture,
-    Search(SearchState),
+    Search(Box<SearchState>),
 }
 
 struct SearchState {
+    exact_aliases: HashSet<String>,
     sequence: u64,
     generation: u64,
     text: String,
@@ -367,8 +369,9 @@ impl Dispatch {
         let icon_dir = store.cache_dir().join(ICON_DISK_DIR);
         Self {
             store,
-            usage,
+            usage: Arc::clone(&usage),
             inner: Mutex::new(Inner {
+                usage,
                 todos: services.todos,
                 notes: services.notes,
                 shelves: services.shelves,
@@ -483,10 +486,61 @@ impl Dispatch {
         storage::lock_mutex(&self.apps).start_menu_has(key)
     }
 
-    /// 应用墙上的条目。正式索引只列开始菜单来源里未隐藏的应用，过滤与搜索里的应用同一套匹配。
+    /// 应用墙上的条目。搜索和应用墙共用别名及隐藏规则。
     #[must_use]
     pub fn wall_apps(&self, filter: &str) -> Vec<WallEntry> {
         storage::lock_mutex(&self.apps).wall(filter)
+    }
+
+    /// 只对已经过滤并排除隐藏项的结果应用历史顺序。
+    pub fn wall_history(&self, filter: &str, recent: bool) -> Vec<WallEntry> {
+        let mut entries = self.wall_apps(filter);
+        self.usage.with_book(|book| {
+            let score = |item: &WallEntry| {
+                let key = launch_key(&item.entry.target);
+                if recent {
+                    book.recent_apps
+                        .iter()
+                        .position(|k| k == &key)
+                        .map_or(0, |i| (book.recent_apps.len() - i) as u64)
+                } else {
+                    book.item_count(&UsageKey::App(key))
+                }
+            };
+            entries.retain(|e| score(e) > 0);
+            entries.sort_by_cached_key(|e| std::cmp::Reverse(score(e)));
+        });
+        entries.truncate(12);
+        entries
+    }
+
+    pub fn app_catalog(&self) -> UserCatalog {
+        storage::lock_mutex(&self.apps).user_catalog()
+    }
+
+    /// 拒绝覆盖编辑期间发生的导入或其它修改。写入失败时不发布新条目。
+    pub fn save_app_catalog(
+        &self,
+        expected: &UserCatalog,
+        next: UserCatalog,
+    ) -> Result<(), String> {
+        let mut apps = storage::lock_mutex(&self.apps);
+        let path = self.store.user_apps_path();
+        self.store.with_write_lock(|| {
+            if &apps.user_catalog() != expected || &load_user_catalog(&path)? != expected {
+                return Err("应用列表已变化，请重新打开编辑".into());
+            }
+            save_user_catalog(&path, &next)?;
+            if let Err(e) = apps.replace_user_catalog(next) {
+                let disk = save_user_catalog(&path, expected);
+                let memory = apps.replace_user_catalog(expected.clone());
+                if disk.is_err() || memory.is_err() {
+                    return Err(format!("索引更新失败，请重新载入应用：{e}"));
+                }
+                return Err(e);
+            }
+            Ok(())
+        })
     }
 
     /// 设置页要列出的隐藏项。
@@ -515,9 +569,25 @@ impl Dispatch {
         match begun {
             Begun::Ready(view) => Ok(view),
             Begun::NeedApps(plan) => {
-                let apps = storage::lock_mutex(&self.apps).query(&plan.text);
+                let (apps, aliases) = {
+                    let mut source = storage::lock_mutex(&self.apps);
+                    let hits = source.query(&plan.text);
+                    let aliases = if hits.iter().any(|a| a.kind == HitKind::Exact) {
+                        let query = plan.text.trim().to_lowercase();
+                        source
+                            .user_catalog()
+                            .aliases
+                            .into_iter()
+                            .filter(|a| a.name.trim().to_lowercase() == query)
+                            .map(|a| launch_key(&a.target))
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    (hits, aliases)
+                };
                 let mut inner = storage::lock_mutex(&self.inner);
-                Ok(inner.finish_local(plan, apps, &self.usage))
+                Ok(inner.finish_local(plan, apps, aliases, &self.usage))
             }
         }
     }
@@ -848,12 +918,13 @@ impl Inner {
         let generation = self.generation;
         let blank = is_blank(text);
         let is_path = looks_like_local_path(text);
-        self.mode = Mode::Search(SearchState {
+        self.mode = Mode::Search(Box::new(SearchState {
             sequence,
             generation,
             text: text.to_owned(),
             start_ns: now,
             local_ready: is_path,
+            exact_aliases: HashSet::new(),
             local_groups: Vec::new(),
             file_hits: Vec::new(),
             file: if blank || is_path {
@@ -872,7 +943,7 @@ impl Inner {
             } else {
                 PathSlot::Idle
             },
-        });
+        }));
         self.latency.push(LatencyRecord {
             metric: LATENCY_METRIC_RESULT,
             source: Some(LATENCY_SOURCE_LOCAL),
@@ -903,6 +974,7 @@ impl Inner {
         &mut self,
         plan: SearchPlan,
         apps: Vec<AppHit>,
+        aliases: HashSet<String>,
         usage: &UsageHandle,
     ) -> QueryView {
         let current = matches!(
@@ -923,6 +995,7 @@ impl Inner {
             )
         });
         if let Mode::Search(state) = &mut self.mode {
+            state.exact_aliases = aliases;
             state.local_groups = groups;
             state.local_ready = true;
         }
@@ -1039,7 +1112,7 @@ impl Inner {
             Mode::Empty => QueryView::idle(ViewPhase::Empty),
             Mode::Capture => QueryView::idle(ViewPhase::Capture),
             Mode::Search(state) => {
-                let (rows, file) = project(state, self.web_engine);
+                let (rows, file) = project(state, self.web_engine, &self.usage);
                 QueryView {
                     phase: ViewPhase::Results,
                     sequence: Some(state.sequence),
@@ -1069,7 +1142,11 @@ impl Inner {
     }
 }
 
-fn project(state: &SearchState, engine: WebSearchEngine) -> (Vec<SearchRow>, FileProgress) {
+fn project(
+    state: &SearchState,
+    engine: WebSearchEngine,
+    usage: &UsageHandle,
+) -> (Vec<SearchRow>, FileProgress) {
     if state.is_path {
         return (state.path_rows.clone(), FileProgress::Idle);
     }
@@ -1095,11 +1172,43 @@ fn project(state: &SearchState, engine: WebSearchEngine) -> (Vec<SearchRow>, Fil
             FileProgress::Settled
         }
     };
-    let mut rows: Vec<SearchRow> = allocate_display(&groups)
-        .into_iter()
-        .map(|(_group, row)| row)
-        .collect();
-    rows = omit_shown_shelf_files(rows, &state.file_hits);
+    // 先合并后截断，避免弱命中耗尽后续类别的名额。稳定排序沿用各来源的原顺序。
+    let mut rows: Vec<_> = groups.into_iter().flat_map(|group| group.items).collect();
+    let shown = shelf_file_identities(&rows);
+    rows.retain(|row| {
+        !matches!((&row.group,&row.detail),
+        (SearchGroup::File, RowDetail::File {path}) if shown.contains(&file_identity(path)))
+    });
+    let query = state.text.trim().to_lowercase();
+    let hash = rank_query_hash(&query);
+    usage.with_book(|book| {
+        rows.sort_by_cached_key(|row| {
+            let tier = if row.group == SearchGroup::Browser {
+                0
+            } else if matches!(&row.usage,UsageKey::App(key) if state.exact_aliases.contains(key)) {
+                1
+            } else {
+                let kind = row.kind.unwrap_or_else(|| {
+                    let name = row.label.to_lowercase();
+                    if name == query {
+                        HitKind::Exact
+                    } else if name.starts_with(&query) {
+                        HitKind::Prefix
+                    } else if name.contains(&query) {
+                        HitKind::Substring
+                    } else {
+                        HitKind::Fuzzy
+                    }
+                });
+                2 + hit_kind_rank(kind)
+            };
+            (
+                tier,
+                std::cmp::Reverse(rank_weight(book, hash.as_deref(), &row.usage)),
+            )
+        });
+    });
+    rows.truncate(DISPLAY_LIMIT);
     if let Some(row) = web_search_row(&state.text, engine) {
         rows.push(row);
     }
@@ -1273,69 +1382,6 @@ pub fn icon_of(entry: &crate::apps::AppEntry) -> Option<super::model::IconKey> {
         }
         LaunchTarget::Url { .. } => None,
     }
-}
-
-/// 已经出现在「收纳」里的文件不再留在「文件」组。去掉之后按来源顺序补后面的文件，仍不超过 20 条。
-/// 文件夹组不在这里比较。网页搜索还没接上，不占这 20 条。
-fn omit_shown_shelf_files(rows: Vec<SearchRow>, hits: &[FileHit]) -> Vec<SearchRow> {
-    let shown = shelf_file_identities(&rows);
-    if shown.is_empty() {
-        return rows;
-    }
-    let mut removed = false;
-    let mut rows: Vec<SearchRow> = rows
-        .into_iter()
-        .filter(|row| {
-            if row.group != SearchGroup::File {
-                return true;
-            }
-            let RowDetail::File { path } = &row.detail else {
-                return true;
-            };
-            if shown.contains(&file_identity(path)) {
-                removed = true;
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    if !removed {
-        return rows;
-    }
-    let present: HashSet<String> = rows
-        .iter()
-        .filter_map(|row| match (&row.group, &row.detail) {
-            (SearchGroup::File, RowDetail::File { path }) => Some(file_identity(path)),
-            _ => None,
-        })
-        .collect();
-    let room = DISPLAY_LIMIT.saturating_sub(rows.len());
-    let mut extra = Vec::new();
-    for hit in hits {
-        if extra.len() >= room {
-            break;
-        }
-        if hit.kind != FileKind::File {
-            continue;
-        }
-        let identity = file_identity(&hit.path);
-        if shown.contains(&identity) || present.contains(&identity) {
-            continue;
-        }
-        extra.push(file_row(hit));
-    }
-    if extra.is_empty() {
-        return rows;
-    }
-    let at = rows
-        .iter()
-        .rposition(|row| row.group == SearchGroup::File)
-        .map(|index| index + 1)
-        .or_else(|| rows.iter().position(|row| row.group == SearchGroup::Folder))
-        .unwrap_or(rows.len());
-    rows.splice(at..at, extra);
-    rows
 }
 
 fn shelf_file_identities(rows: &[SearchRow]) -> HashSet<String> {

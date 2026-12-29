@@ -28,7 +28,12 @@ pub(crate) fn pick_export(owner: HWND) -> Result<Option<PathBuf>, String> {
 /// 导入的压缩包。取消返回 `Ok(None)`。只接受已经存在的文件。
 pub(crate) fn pick_import(owner: HWND) -> Result<Option<PathBuf>, String> {
     // SAFETY: 与 [`pick_export`] 相同。
-    unsafe { with_com(|| show_open(owner)) }
+    unsafe { with_com(|| show_open(owner, "导入", "zip")) }
+}
+
+pub(crate) fn pick_exe(owner: HWND) -> Result<Option<PathBuf>, String> {
+    // SAFETY: 与 pick_import 一样，系统对话框在界面线程使用。
+    unsafe { with_com(|| show_open(owner, "选择程序", "exe")) }
 }
 
 unsafe fn with_com(
@@ -63,7 +68,7 @@ unsafe fn show_save(owner: HWND) -> Result<Option<PathBuf>, String> {
     }
     .map_err(|_| CANNOT_PICK.to_owned())?;
     // 筛选字符串要活到对话框关闭。SetFileTypes 复制结构体，不保证复制字符串。
-    let filter = unsafe { prepare_zip(&dialog, "导出") }?;
+    let filter = unsafe { prepare_filter(&dialog, "导出", "zip") }?;
     let suggested = HSTRING::from("Lanwork.zip");
     unsafe { dialog.SetFileName(&suggested) }.map_err(|_| CANNOT_PICK.to_owned())?;
     let picked = finish(&dialog, owner);
@@ -71,7 +76,7 @@ unsafe fn show_save(owner: HWND) -> Result<Option<PathBuf>, String> {
     picked
 }
 
-unsafe fn show_open(owner: HWND) -> Result<Option<PathBuf>, String> {
+unsafe fn show_open(owner: HWND, title: &str, ext: &str) -> Result<Option<PathBuf>, String> {
     // SAFETY: FileOpenDialog 是系统里的进程内类。
     let dialog: IFileOpenDialog = unsafe {
         CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|_| CANNOT_PICK)?
@@ -83,31 +88,35 @@ unsafe fn show_open(owner: HWND) -> Result<Option<PathBuf>, String> {
         )
     }
     .map_err(|_| CANNOT_PICK.to_owned())?;
-    let filter = unsafe { prepare_zip(&dialog, "导入") }?;
+    let filter = unsafe { prepare_filter(&dialog, title, ext) }?;
     let picked = finish(&dialog, owner);
     drop(filter);
     picked
 }
 
-struct ZipFilter {
+struct FileFilter {
     name: HSTRING,
     spec: HSTRING,
     ext: HSTRING,
     title: HSTRING,
 }
 
-unsafe fn prepare_zip(dialog: &IFileDialog, title: &str) -> Result<ZipFilter, String> {
-    let filter = ZipFilter {
-        name: HSTRING::from("Zip"),
-        spec: HSTRING::from("*.zip"),
-        ext: HSTRING::from("zip"),
+unsafe fn prepare_filter(
+    dialog: &IFileDialog,
+    title: &str,
+    ext: &str,
+) -> Result<FileFilter, String> {
+    let filter = FileFilter {
+        name: HSTRING::from(ext),
+        spec: HSTRING::from(format!("*.{ext}")),
+        ext: HSTRING::from(ext),
         title: HSTRING::from(title),
     };
     let types = [COMDLG_FILTERSPEC {
         pszName: PCWSTR(filter.name.as_ptr()),
         pszSpec: PCWSTR(filter.spec.as_ptr()),
     }];
-    // SAFETY: 筛选字符串由返回的 ZipFilter 持有，调用方要留到 Show 返回。
+    // SAFETY: 筛选字符串由返回的 FileFilter 持有，调用方要留到 Show 返回。
     unsafe { dialog.SetFileTypes(&types) }.map_err(|_| CANNOT_PICK.to_owned())?;
     unsafe { dialog.SetFileTypeIndex(1) }.map_err(|_| CANNOT_PICK.to_owned())?;
     unsafe { dialog.SetDefaultExtension(&filter.ext) }.map_err(|_| CANNOT_PICK.to_owned())?;

@@ -1160,7 +1160,7 @@ fn display_limit_and_icons_cover_only_visible_rows() {
 }
 
 #[test]
-fn file_and_folder_groups_keep_source_order_inside_each_group() {
+fn matching_folders_outrank_unrelated_files_and_ties_keep_source_order() {
     let (_temp, store) = open_store();
     let (files, _) = script(file_result(
         FileSource::WindowsSearch,
@@ -1176,9 +1176,9 @@ fn file_and_folder_groups_keep_source_order_inside_each_group() {
     let view = dispatch.poll().unwrap().view;
     assert_eq!(
         groups(&view),
-        vec![SearchGroup::File, SearchGroup::Folder, SearchGroup::Folder]
+        vec![SearchGroup::Folder, SearchGroup::Folder, SearchGroup::File]
     );
-    assert_eq!(labels(&view), vec!["a.txt", "b-folder", "c-folder"]);
+    assert_eq!(labels(&view), vec!["b-folder", "c-folder", "a.txt"]);
     let record = dispatch
         .latency_records()
         .into_iter()
@@ -1744,4 +1744,88 @@ fn dispatch_refresh_report_and_store_icon_key_match_wall_and_search() {
 fn write_todo(store: &Store, id: &str, body: &str) {
     let path = store.document_path(&DocumentId::Todo(id.into())).unwrap();
     std::fs::write(path, body).unwrap();
+}
+
+#[derive(Default)]
+struct Editable(UserCatalog);
+impl AppLookup for Editable {
+    fn query(&mut self, _: &str) -> Vec<AppHit> {
+        vec![
+            app_named("wx", HitKind::Exact),
+            app_named("微信", HitKind::Exact),
+            app_named("文献", HitKind::Initial),
+        ]
+    }
+    fn wall(&mut self, filter: &str) -> Vec<lanwork_core::apps::WallEntry> {
+        self.query(filter)
+            .into_iter()
+            .filter(|h| h.entry.name.contains(filter))
+            .map(|hit| lanwork_core::apps::WallEntry {
+                entry: hit.entry,
+                kind: None,
+            })
+            .collect()
+    }
+    fn user_catalog(&mut self) -> UserCatalog {
+        self.0.clone()
+    }
+    fn replace_user_catalog(&mut self, catalog: UserCatalog) -> Result<(), String> {
+        self.0 = catalog;
+        Ok(())
+    }
+}
+
+#[test]
+fn catalog_is_atomic_and_exact_alias_overrides_system_name_and_history() {
+    let (_temp, store) = open_store();
+    let (search, _, _) = ready(store.clone(), Editable::default(), BlankFiles);
+    assert!(search.wall_history("", false).is_empty());
+    assert_eq!(search.wall_apps("").len(), 3);
+    let initial = search.submit(Surface::Panel, "wx").unwrap();
+    for i in [0, 0, 1] {
+        search.record_open_for_query(&initial.rows[i].usage, "wx");
+    }
+    assert_eq!(search.wall_history("", false)[0].entry.name, "wx");
+    assert_eq!(search.wall_history("", true)[0].entry.name, "微信");
+    assert_eq!(search.wall_history("wx", true).len(), 1);
+    let before = search.app_catalog();
+    let mut next = before.clone();
+    next.set_aliases(&app_named("微信", HitKind::Exact).entry.target, "WX");
+    let path = store.user_apps_path();
+    std::fs::create_dir(&path).unwrap();
+    assert!(search.save_app_catalog(&before, next.clone()).is_err());
+    assert_eq!(search.app_catalog(), before);
+    std::fs::remove_dir(&path).unwrap();
+    search.save_app_catalog(&before, next.clone()).unwrap();
+    assert!(search.save_app_catalog(&before, before.clone()).is_err());
+    assert_eq!(load_user_catalog(&path).unwrap(), next);
+    assert_eq!(
+        labels(&search.submit(Surface::Panel, "wx").unwrap()),
+        ["微信", "wx", "文献"]
+    );
+}
+
+#[test]
+fn late_exact_file_beats_weak_app_and_manual_selection_survives() {
+    let (_temp, store) = open_store();
+    let (files, _) = script(file_result(
+        FileSource::WindowsSearch,
+        vec![file_hit("wx", FileKind::File)],
+    ));
+    let (search, now, _) = ready(store, WxApps, files);
+    let initial = search.submit(Surface::Panel, "wx").unwrap();
+    let selected = &initial.rows[0].usage;
+    now.store(FILE_QUERY_DELAY_MS * 1_000_000, Ordering::SeqCst);
+    let view = search.poll().unwrap().view;
+    assert_eq!(groups(&view), [SearchGroup::File, SearchGroup::Application]);
+    assert_eq!(
+        lanwork_core::shell::selection_after_refresh(
+            &mut None,
+            Some(selected),
+            true,
+            &view.rows,
+            false
+        ),
+        1
+    );
 }

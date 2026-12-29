@@ -64,6 +64,7 @@ impl UsageKeep {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UsageBook {
+    pub(super) recent_apps: Vec<String>,
     items: HashMap<UsageKey, u64>,
     queries: HashMap<String, HashMap<UsageKey, u64>>,
 }
@@ -104,6 +105,11 @@ impl UsageBook {
         ) || key_blank(key)
         {
             return false;
+        }
+        if let UsageKey::App(app) = key {
+            self.recent_apps.retain(|k| k != app);
+            self.recent_apps.insert(0, app.clone());
+            self.recent_apps.truncate(64);
         }
         let count = self.items.entry(key.clone()).or_insert(0);
         *count = count.saturating_add(1);
@@ -279,7 +285,15 @@ fn decode_book(bytes: &[u8]) -> Decoded {
         Err(_) => return Decoded::Corrupt,
     };
     let _ = file.schema_version;
-    let mut book = UsageBook::default();
+    let mut book = UsageBook {
+        recent_apps: file
+            .recent_apps
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .take(64)
+            .collect(),
+        ..UsageBook::default()
+    };
     for row in file.items {
         if let Some((key, count)) = row.into_count() {
             book.items.insert(key, count);
@@ -323,6 +337,7 @@ fn encode_book(book: &UsageBook) -> Vec<u8> {
             .then_with(|| left.item.sort_key().cmp(&right.item.sort_key()))
     });
     let file = FileDto {
+        recent_apps: book.recent_apps.clone(),
         schema_version: SCHEMA_VERSION,
         items,
         queries,
@@ -338,6 +353,8 @@ fn valid_hash(text: &str) -> bool {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FileDto {
+    #[serde(default, rename = "recentApps", skip_serializing_if = "Vec::is_empty")]
+    recent_apps: Vec<String>,
     #[serde(rename = "schemaVersion", default = "current_schema")]
     schema_version: u32,
     #[serde(default)]
@@ -653,6 +670,19 @@ mod tests {
             group_id: group.to_owned(),
             path: path.to_owned(),
         }
+    }
+
+    #[test]
+    fn recent_launches_round_trip_without_duplicates() {
+        let mut book = UsageBook::default();
+        for id in ["a", "a", "b", "a", "b"] {
+            book.record(&UsageKey::App(id.into()), "");
+        }
+        let Decoded::Ready(saved) = decode_book(&encode_book(&book)) else {
+            panic!()
+        };
+        assert_eq!(saved.recent_apps, ["b", "a"]);
+        assert_eq!(saved.item_count(&UsageKey::App("a".into())), 3);
     }
 
     #[test]
