@@ -346,6 +346,8 @@ fn shelf_ref(name: &str) -> ShelfRefRow {
         missing: false,
         web: false,
         folder: false,
+        note: false,
+        badge: slint::SharedString::default(),
         selected: false,
     }
 }

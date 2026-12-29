@@ -146,6 +146,26 @@ impl ShelfCommands {
         self.service.remove_web_ref(id, url)
     }
 
+    /// 把一篇便签的稳定 ID 引用加入分组。不复制正文，也不删除原文。
+    pub fn add_note_ref(
+        &self,
+        group_id: Option<&str>,
+        note_id: &str,
+    ) -> Result<AddRefsOutcome, ShelfError> {
+        if let Some(id) = group_id {
+            self.service.check_group_id(id)?;
+        }
+        self.service.check_note_id(note_id)?;
+        self.service.add_note_ref(group_id, note_id)
+    }
+
+    /// 从分组去掉一条便签引用。不删除原便签。
+    pub fn remove_note_ref(&self, id: &str, note_id: &str) -> Result<Shelf, ShelfError> {
+        self.service.check_group_id(id)?;
+        self.service.check_note_id(note_id)?;
+        self.service.remove_note_ref(id, note_id)
+    }
+
     pub fn link_todo(&self, id: &str, todo_id: &str) -> Result<Shelf, ShelfError> {
         self.service.check_group_id(id)?;
         self.service.check_todo_id(todo_id)?;

@@ -60,6 +60,8 @@ fn lay_out(window: &Rc<MinimalSoftwareWindow>, open: bool, count: usize, selecte
         missing: false,
         web: false,
         folder: false,
+        note: false,
+        badge: slint::SharedString::default(),
         selected: false,
     }])));
     data.set_selected_ref(if selected { 0 } else { -1 });

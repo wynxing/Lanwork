@@ -31,6 +31,8 @@ pub struct Shelf {
     pub order: i64,
     /// 关联的待办 id，按关联的先后。同一条只出现一次。旧文件的单条 `todoId` 读入时成为第一项。
     pub todo_ids: Vec<String>,
+    /// 引用的便签 id（稳定 ID 引用，不复制正文）。同一组内去重。
+    pub note_ids: Vec<String>,
     pub refs: Vec<ShelfRef>,
     /// 网页引用。只保存网址和标题，不保存页面正文，也不保存网站图标字节。
     pub web_refs: Vec<WebRef>,
@@ -131,6 +133,8 @@ pub(crate) struct ShelfFile {
     legacy_todo_id: Option<String>,
     #[serde(rename = "todoIds", default, skip_serializing_if = "Vec::is_empty")]
     todo_ids: Vec<String>,
+    #[serde(rename = "noteIds", default, skip_serializing_if = "Vec::is_empty")]
+    note_ids: Vec<String>,
     #[serde(default)]
     refs: Vec<RefFile>,
     #[serde(rename = "webRefs", default, skip_serializing_if = "Vec::is_empty")]
@@ -190,7 +194,7 @@ struct RefFile {
 }
 
 pub(crate) enum LoadedShelf {
-    Group(Shelf),
+    Group(Box<Shelf>),
     Unsupported { found: u32 },
 }
 
@@ -203,6 +207,7 @@ impl ShelfFile {
             order: shelf.order,
             legacy_todo_id: None,
             todo_ids: shelf.todo_ids.clone(),
+            note_ids: shelf.note_ids.clone(),
             float: shelf.float,
             float_dock: shelf.float_dock,
             float_stack: shelf.float_stack.clone(),
@@ -284,18 +289,27 @@ impl ShelfFile {
                 todo_ids.push(id);
             }
         }
-        LoadedShelf::Group(Shelf {
+        let mut note_ids: Vec<String> = Vec::new();
+        for id in self.note_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || note_ids.iter().any(|existing| existing == trimmed) {
+                continue;
+            }
+            note_ids.push(trimmed.to_owned());
+        }
+        LoadedShelf::Group(Box::new(Shelf {
             id: file_id,
             name: self.name,
             order: self.order,
             todo_ids,
+            note_ids,
             refs,
             web_refs,
             float: self.float,
             float_dock: self.float_dock,
             float_stack: self.float_stack,
             float_shown: self.float_shown,
-        })
+        }))
     }
 }
 

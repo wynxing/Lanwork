@@ -15,6 +15,8 @@ pub enum ShelfError {
     InvalidId { id: String },
     /// 待办 id 不是单个合法的文件名分量。不检查该待办是否存在。
     InvalidTodoId { id: String },
+    /// 便签 id 不是单个合法的文件名分量。不检查该便签是否存在。
+    InvalidNoteId { id: String },
     /// 名称去掉首尾空白后为空。
     BlankName,
     /// 数据目录里没有这个分组。
@@ -44,6 +46,7 @@ impl fmt::Display for ShelfError {
         match self {
             Self::InvalidId { id } => write!(f, "收纳标识无效：{id}"),
             Self::InvalidTodoId { id } => write!(f, "待办标识无效：{id}"),
+            Self::InvalidNoteId { id } => write!(f, "便签标识无效：{id}"),
             Self::BlankName => write!(f, "名称为空"),
             Self::NotFound { id } => write!(f, "找不到收纳分组：{id}"),
             Self::UnsupportedSchema { id, found } => {

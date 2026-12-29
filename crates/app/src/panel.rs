@@ -149,8 +149,8 @@ pub(crate) fn install(
     let notices = external.subscribe();
     let log = store.clone();
     let controller = Controller {
-        notes: NotesPage::new(&ui, notes, store.clone()),
-        shelves: ShelvesPage::new(&ui, shelves, todos.clone(), icons, store.clone()),
+        notes: NotesPage::new(&ui, notes.clone(), store.clone()),
+        shelves: ShelvesPage::new(&ui, shelves, notes, todos.clone(), icons, store.clone()),
         apps: AppsPage::new(&ui, store.clone()),
         settings: SettingsPage::new(&ui, settings, store.clone(), external.clone()),
         external,

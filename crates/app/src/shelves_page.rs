@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lanwork_core::dispatch::{IconCache, RgbaImage};
+use lanwork_core::notes::NoteCommands;
 use lanwork_core::panel::{
-    GroupPick, GroupRow, GroupSelect, ItemMods, ItemSelect, ListViewport, ShelfItemId, ShelfLine,
-    TodoChoice, clear_group_checks, clear_items, click_item, context_item, drag_items,
-    enter_group_select, first_group_for_todo, group_mods, group_row_height, group_rows,
-    group_select_after_delete, hit_row, is_double_click, item_mods, left_window, linked_todo_ids,
-    linked_todos, outside_window, pick_group_row, pick_selection, release_moves,
-    reordered_group_ids, retain_group_select, retain_items, select_all_groups, select_all_items,
-    shelf_lines, todo_choices,
+    GroupPick, GroupRow, GroupSelect, ItemMods, ItemSelect, ListViewport, NoteRefStatus,
+    PanelTarget, ShelfItemId, ShelfLine, TodoChoice, clear_group_checks, clear_items, click_item,
+    context_item, drag_items, enter_group_select, first_group_for_todo, group_mods,
+    group_row_height, group_rows, group_select_after_delete, hit_row, is_double_click, item_mods,
+    left_window, linked_todo_ids, linked_todos, outside_window, pick_group_row, pick_selection,
+    release_moves, reordered_group_ids, retain_group_select, retain_items, select_all_groups,
+    select_all_items, shelf_lines_with_notes, todo_choices,
 };
 use lanwork_core::shelves::{IncomingRef, IncomingWeb, Shelf, ShelfCommands};
 use lanwork_core::storage::Store;
@@ -69,6 +70,7 @@ fn drop_target() -> Option<String> {
 
 pub(crate) struct ShelvesPage {
     shelves: Option<ShelfCommands>,
+    notes: Option<NoteCommands>,
     todos: TodoCommands,
     icon_cache: Arc<Mutex<IconCache>>,
     web_icons: Arc<WebIcons>,
@@ -98,12 +100,14 @@ impl ShelvesPage {
     pub(crate) fn new(
         ui: &Panel,
         shelves: Option<ShelfCommands>,
+        notes: Option<NoteCommands>,
         todos: TodoCommands,
         icon_cache: Arc<Mutex<IconCache>>,
         store: Store,
     ) -> Self {
         let page = Self {
             shelves,
+            notes,
             todos,
             icon_cache,
             web_icons: web_icons::shared(),
@@ -281,12 +285,14 @@ impl ShelvesPage {
         self.refresh_visible(ui, true);
     }
 
-    fn lines_of(shelf: Option<&Shelf>) -> Vec<ShelfLine> {
-        shelf.map(shelf_lines).unwrap_or_default()
+    fn lines_of(&self, shelf: Option<&Shelf>) -> Vec<ShelfLine> {
+        shelf
+            .map(|shelf| shelf_lines_with_notes(shelf, self.notes.as_ref()))
+            .unwrap_or_default()
     }
 
     fn push_refs(&mut self, ui: &Panel) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let before = self.items.ids.clone();
         self.items = retain_items(&self.items, &ids);
@@ -302,7 +308,7 @@ impl ShelvesPage {
         let data = ui.global::<ShelvesPageData>();
         data.set_ref_count(to_i32(self.items.ids.len()));
         data.set_confirm_refs(self.confirm_items);
-        data.set_can_open_folder(self.items.ids.iter().any(|id| !id.web));
+        data.set_can_open_folder(self.items.ids.iter().any(|id| !id.web && !id.note));
     }
 
     fn publish_group_chrome(&self, ui: &Panel) {
@@ -325,7 +331,7 @@ impl ShelvesPage {
             .list
             .iter()
             .find(|shelf| shelf.id == group_id)
-            .map(shelf_lines)
+            .map(|shelf| shelf_lines_with_notes(shelf, self.notes.as_ref()))
             .unwrap_or_default();
         let data = ui.global::<ShelvesPageData>();
         let Some(plan) = self.view.refresh(&lines, force, &data) else {
@@ -442,7 +448,7 @@ impl ShelvesPage {
     }
 
     fn select_ref(&mut self, ui: &Panel, index: i32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         if let Ok(index) = usize::try_from(index) {
             self.items = click_item(&self.items, &item_ids(&lines), index, ItemMods::Plain);
             self.confirm_items = false;
@@ -470,6 +476,8 @@ impl ShelvesPage {
         for item in &chosen {
             let removed = if item.web {
                 shelves.remove_web_ref(&group_id, &item.key)
+            } else if item.note {
+                shelves.remove_note_ref(&group_id, &item.key)
             } else {
                 shelves.remove_ref(&group_id, &item.key)
             };
@@ -499,15 +507,33 @@ impl ShelvesPage {
         self.publish_ref_chrome(ui);
     }
 
-    /// Enter、双击或「打开」：选中的路径用 Windows Shell 打开，网页引用用默认浏览器打开保存的网址。
+    /// Enter、双击或「打开」：路径用 Windows Shell 打开，网页用默认浏览器打开，便签定位到面板便签页。
     fn open_ref(&mut self, ui: &Panel) {
         let items = self.items.ids.clone();
         if items.is_empty() {
             return;
         }
         self.close_menu(ui);
+        let lines = self.lines_of(self.selected_shelf());
         let mut first_error = None;
         for item in items {
+            if item.note {
+                let missing = lines
+                    .iter()
+                    .find(|line| line.note && line.key == item.key)
+                    .is_some_and(|line| line.note_status == Some(NoteRefStatus::Missing));
+                if missing {
+                    if first_error.is_none() {
+                        first_error = Some("便签已失效".to_owned());
+                    }
+                    continue;
+                }
+                let note_id = item.key;
+                let _ = slint::invoke_from_event_loop(move || {
+                    crate::panel::open_target(PanelTarget::Note { note_id });
+                });
+                continue;
+            }
             if item.web {
                 if !self.view.has_icon(&item.key)
                     && let Err(err) = web_icons::retry(Arc::clone(&self.web_icons), &item.key)
@@ -539,7 +565,7 @@ impl ShelvesPage {
             .items
             .ids
             .iter()
-            .filter(|item| !item.web)
+            .filter(|item| !item.web && !item.note)
             .map(|item| item.key.clone())
             .collect();
         if paths.is_empty() {
@@ -699,7 +725,7 @@ impl ShelvesPage {
     }
 
     fn ref_press(&mut self, index: i32, x: f32, y: f32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         self.view.press_at(&lines, index, x, y, true);
     }
 
@@ -729,7 +755,7 @@ impl ShelvesPage {
     }
 
     fn arm_drag(&mut self, ui: &Panel, index: usize, origin: (f32, f32)) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let payload = drag_items(&self.items, &ids, index);
         let pressed_selected = ids
@@ -745,7 +771,7 @@ impl ShelvesPage {
         }
         let paths = payload
             .iter()
-            .filter(|item| !item.web)
+            .filter(|item| !item.web && !item.note)
             .map(|item| item.key.clone())
             .collect();
         let urls = payload
@@ -907,7 +933,7 @@ impl ShelvesPage {
         if ui.global::<ShelvesPageData>().get_ref_dragging() {
             return;
         }
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let Ok(index) = usize::try_from(index) else {
             return;
@@ -932,7 +958,7 @@ impl ShelvesPage {
     }
 
     fn ref_menu(&mut self, ui: &Panel, index: i32, x: f32, y: f32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let Ok(index) = usize::try_from(index) else {
             return;
@@ -972,7 +998,7 @@ impl ShelvesPage {
             false,
             MenuAction::Open,
         );
-        let folder = self.items.ids.iter().any(|item| !item.web);
+        let folder = self.items.ids.iter().any(|item| !item.web && !item.note);
         push(
             &mut rows,
             &mut actions,
@@ -989,12 +1015,16 @@ impl ShelvesPage {
             true,
             MenuAction::Remove,
         );
-        let others: Vec<(String, String)> = self
-            .list
-            .iter()
-            .filter(|shelf| self.selected.as_deref() != Some(shelf.id.as_str()))
-            .map(|shelf| (shelf.id.clone(), shelf.name.clone()))
-            .collect();
+        let movable = self.items.ids.iter().any(|item| !item.note);
+        let others: Vec<(String, String)> = if movable {
+            self.list
+                .iter()
+                .filter(|shelf| self.selected.as_deref() != Some(shelf.id.as_str()))
+                .map(|shelf| (shelf.id.clone(), shelf.name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !others.is_empty() {
             push(
                 &mut rows,
@@ -1044,7 +1074,7 @@ impl ShelvesPage {
                     .items
                     .ids
                     .iter()
-                    .filter(|item| !item.web)
+                    .filter(|item| !item.web && !item.note)
                     .map(|item| item.key.clone())
                     .collect();
                 let urls: Vec<String> = self
@@ -1080,7 +1110,7 @@ impl ShelvesPage {
     }
 
     fn select_all_refs(&mut self, ui: &Panel) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         self.items = select_all_items(&self.items, &item_ids(&lines));
         self.confirm_items = false;
         self.close_menu(ui);
@@ -1282,6 +1312,7 @@ fn item_ids(lines: &[ShelfLine]) -> Vec<ShelfItemId> {
         .map(|line| ShelfItemId {
             key: line.key.clone(),
             web: line.web,
+            note: line.note,
         })
         .collect()
 }

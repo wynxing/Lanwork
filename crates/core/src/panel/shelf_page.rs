@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::notes::{NoteCommands, display_title};
 use crate::shelves::{Shelf, ShelfRef, web_display_name};
 use crate::todos::{TodoItem, TodoList};
 
@@ -53,7 +54,7 @@ pub fn group_rows(shelves: &[Shelf], lists: &[TodoList]) -> Vec<GroupRow> {
         .map(|shelf| GroupRow {
             id: shelf.id.clone(),
             name: shelf.name.clone(),
-            count: shelf.refs.len() + shelf.web_refs.len(),
+            count: shelf.refs.len() + shelf.web_refs.len() + shelf.note_ids.len(),
             todo_titles: shelf
                 .todo_ids
                 .iter()
@@ -149,24 +150,47 @@ pub fn todo_choices(lists: &[TodoList], keyword: &str) -> Vec<TodoChoice> {
         .collect()
 }
 
-/// 分组里的一行。路径引用在前，网页引用在后。`web` 为真时 `key` 是保存的网址。
+/// 收纳里引用的便签当前状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteRefStatus {
+    /// 正常便签，可定位打开。
+    Active,
+    /// 便签在回收站中，引用安全保留，打开时定位到回收站。
+    Trashed,
+    /// 便签已被永久删除、找不到或服务不可用。
+    Missing,
+}
+
+/// 分组里的一行。路径引用在前，网页引用居中，便签引用在后。
+/// `web` 为真时 `key` 是保存的网址；`note` 为真时 `key` 是便签 id。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfLine {
     pub key: String,
     pub name: String,
     pub web: bool,
+    pub note: bool,
+    pub note_status: Option<NoteRefStatus>,
     pub folder: bool,
 }
 
-/// 路径引用保持原顺序，网页引用接在后面。网页行的名称用标题，标题为空时用网址。
+/// 路径引用保持原顺序，网页引用接在后面，最后是便签引用（无便签服务时按失效占位显示）。
 #[must_use]
 pub fn shelf_lines(shelf: &Shelf) -> Vec<ShelfLine> {
-    let mut lines = Vec::with_capacity(shelf.refs.len() + shelf.web_refs.len());
+    shelf_lines_with_notes(shelf, None)
+}
+
+/// 结合便签服务解析便签引用标题和失效状态。不复制正文，也不修改引用。
+#[must_use]
+pub fn shelf_lines_with_notes(shelf: &Shelf, notes: Option<&NoteCommands>) -> Vec<ShelfLine> {
+    let mut lines =
+        Vec::with_capacity(shelf.refs.len() + shelf.web_refs.len() + shelf.note_ids.len());
     for item in &shelf.refs {
         lines.push(ShelfLine {
             key: item.path.clone(),
             name: item.name.clone(),
             web: false,
+            note: false,
+            note_status: None,
             folder: item.folder,
         });
     }
@@ -175,6 +199,26 @@ pub fn shelf_lines(shelf: &Shelf) -> Vec<ShelfLine> {
             key: item.url.clone(),
             name: web_display_name(&item.title, &item.url),
             web: true,
+            note: false,
+            note_status: None,
+            folder: false,
+        });
+    }
+    for id in &shelf.note_ids {
+        let (name, status) = match notes.and_then(|service| service.get(id).ok()) {
+            Some(note) if note.is_deleted() => (
+                display_title(&note.title).to_owned(),
+                NoteRefStatus::Trashed,
+            ),
+            Some(note) => (display_title(&note.title).to_owned(), NoteRefStatus::Active),
+            None => ("便签".to_owned(), NoteRefStatus::Missing),
+        };
+        lines.push(ShelfLine {
+            key: id.clone(),
+            name,
+            web: false,
+            note: true,
+            note_status: Some(status),
             folder: false,
         });
     }
@@ -202,6 +246,7 @@ mod tests {
             name: format!("分组 {id}"),
             order: 0,
             todo_ids: todos.iter().map(|id| (*id).to_owned()).collect(),
+            note_ids: Vec::new(),
             refs: paths
                 .iter()
                 .map(|path| ShelfRef {
@@ -393,18 +438,25 @@ mod tests {
             title: "页面".to_owned(),
             added_at: 2,
         });
+        shelf.note_ids.push("n1".to_owned());
         let rows = group_rows(std::slice::from_ref(&shelf), &[]);
-        assert_eq!(rows[0].count, 3);
+        assert_eq!(rows[0].count, 4);
         let lines = shelf_lines(&shelf);
         assert_eq!(
             lines
                 .iter()
-                .map(|line| (line.key.as_str(), line.name.as_str(), line.web))
+                .map(|line| (line.key.as_str(), line.name.as_str(), line.web, line.note))
                 .collect::<Vec<_>>(),
             [
-                ("C:\\a", "C:\\a", false),
-                ("https://example.com/a", "https://example.com/a", true),
-                ("https://example.com/b", "页面", true),
+                ("C:\\a", "C:\\a", false, false),
+                (
+                    "https://example.com/a",
+                    "https://example.com/a",
+                    true,
+                    false
+                ),
+                ("https://example.com/b", "页面", true, false),
+                ("n1", "便签", false, true),
             ]
         );
     }

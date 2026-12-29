@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lanwork_core::dispatch::{IconCache, RgbaImage};
+use lanwork_core::notes::NoteCommands;
 use lanwork_core::panel::{
-    DropEffect, DropZone, FLOAT_HEIGHT, FLOAT_WIDTH, Flip, LinkedTodo, PanelTarget, PxBox,
-    ShelfLine, StackPage, float_default_origin, linked_todos, shelf_lines, shelf_source,
+    DropEffect, DropZone, FLOAT_HEIGHT, FLOAT_WIDTH, Flip, LinkedTodo, NoteRefStatus, PanelTarget,
+    PxBox, ShelfLine, StackPage, float_default_origin, linked_todos, shelf_lines_with_notes,
+    shelf_source,
 };
 use lanwork_core::shell::{Backdrop, WorkArea, solid_rgb, to_physical};
 use lanwork_core::shelves::{IncomingRef, IncomingWeb, ShelfCommands, ShelfError};
@@ -75,6 +77,7 @@ struct FloatWindow {
 
 struct Floats {
     shelves: ShelfCommands,
+    notes: Option<NoteCommands>,
     todos: TodoCommands,
     icons: Arc<Mutex<IconCache>>,
     web_icons: Arc<WebIcons>,
@@ -92,6 +95,7 @@ thread_local! {
 /// 启动时调用一次。没有收纳服务时不调用，悬浮窗打不开。
 pub(crate) fn install(
     shelves: ShelfCommands,
+    notes: Option<NoteCommands>,
     todos: TodoCommands,
     icons: Arc<Mutex<IconCache>>,
     store: Store,
@@ -100,6 +104,7 @@ pub(crate) fn install(
     FLOATS.with(|cell| {
         *cell.borrow_mut() = Some(Floats {
             shelves,
+            notes,
             todos,
             icons,
             web_icons: web_icons::shared(),
@@ -128,6 +133,7 @@ fn with_floats(action: impl FnOnce(&mut Floats) + 'static) {
 
 struct Ctx<'a> {
     shelves: &'a ShelfCommands,
+    notes: Option<&'a NoteCommands>,
     todos: &'a TodoCommands,
     icons: &'a Arc<Mutex<IconCache>>,
     web_icons: &'a Arc<WebIcons>,
@@ -267,6 +273,7 @@ pub(crate) fn on_changed() {
     with_floats(|floats| {
         let ctx = Ctx {
             shelves: &floats.shelves,
+            notes: floats.notes.as_ref(),
             todos: &floats.todos,
             icons: &floats.icons,
             web_icons: &floats.web_icons,
@@ -314,6 +321,7 @@ impl Floats {
         let pending = {
             let ctx = Ctx {
                 shelves: &self.shelves,
+                notes: self.notes.as_ref(),
                 todos: &self.todos,
                 icons: &self.icons,
                 web_icons: &self.web_icons,
@@ -442,7 +450,7 @@ impl Floats {
         let mut window = FloatWindow {
             ui,
             group_id: group_id.to_owned(),
-            lines: shelf_lines(&shelf),
+            lines: shelf_lines_with_notes(&shelf, self.notes.as_ref()),
             todo_ids: shelf.todo_ids,
             links: Vec::new(),
             view: RefsView::new(),
@@ -983,7 +991,7 @@ impl FloatWindow {
             Ok(shelf) => {
                 self.ui
                     .set_source(shelf_source(Some(shelf.name.as_str())).into());
-                self.lines = shelf_lines(&shelf);
+                self.lines = shelf_lines_with_notes(&shelf, ctx.notes);
                 self.todo_ids = shelf.todo_ids;
                 self.clear_error();
             }
@@ -1100,12 +1108,29 @@ impl FloatWindow {
         self.push();
     }
 
-    /// Enter、双击或「打开」：路径用 Windows Shell 打开，网页引用用默认浏览器打开保存的网址。
+    /// Enter、双击或「打开」：路径用 Windows Shell 打开，网页用默认浏览器打开，便签定位到面板便签页。
     /// 还没有网站图标时再取一次，不挡住打开。
     fn open_ref(&mut self, ctx: &Ctx<'_>) {
         let Some(key) = self.view.selected().map(str::to_owned) else {
             return;
         };
+        if self.view.selected_is_note() {
+            let missing = self
+                .lines
+                .iter()
+                .find(|line| line.note && line.key == key)
+                .is_some_and(|line| line.note_status == Some(NoteRefStatus::Missing));
+            if missing {
+                self.fail("便签已失效");
+                return;
+            }
+            self.clear_error();
+            let note_id = key;
+            let _ = slint::invoke_from_event_loop(move || {
+                crate::panel::open_target(PanelTarget::Note { note_id });
+            });
+            return;
+        }
         if self.view.selected_is_web() {
             self.clear_error();
             if !self.view.has_icon(&key)
@@ -1125,9 +1150,9 @@ impl FloatWindow {
         self.spawn_open(key);
     }
 
-    /// Ctrl+Enter：打开路径的上一级。网页引用没有所在目录，这次按键不做任何事。
+    /// Ctrl+Enter：打开路径的上一级。网页引用和便签引用没有所在目录，这次按键不做任何事。
     fn open_ref_folder(&mut self) {
-        if self.view.selected_is_web() {
+        if self.view.selected_is_web() || self.view.selected_is_note() {
             return;
         }
         let Some(path) = self.view.selected() else {
@@ -1175,6 +1200,8 @@ impl FloatWindow {
         };
         let removed = if self.view.selected_is_web() {
             ctx.shelves.remove_web_ref(&self.group_id, &key)
+        } else if self.view.selected_is_note() {
+            ctx.shelves.remove_note_ref(&self.group_id, &key)
         } else {
             ctx.shelves.remove_ref(&self.group_id, &key)
         };

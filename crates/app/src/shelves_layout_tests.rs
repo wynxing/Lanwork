@@ -35,6 +35,8 @@ fn item(name: &str, selected: bool) -> ShelfRefRow {
         missing: false,
         web: false,
         folder: false,
+        note: false,
+        badge: SharedString::default(),
         selected,
     }
 }

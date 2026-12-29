@@ -245,3 +245,130 @@ fn purge_notice_clears_every_link() {
         ["todo-b".to_owned()]
     );
 }
+
+#[test]
+fn note_refs_create_default_group_dedup_and_never_copy_or_delete_note() {
+    let (_temp, store, service) = service();
+    let notes = crate::notes::NoteCommands::open(store.clone()).unwrap();
+    let note = notes
+        .create(&crate::notes::NoteInput {
+            title: "会议纪要".into(),
+            body: "第一行\n第二行".into(),
+            tags: Vec::new(),
+            pinned: false,
+        })
+        .unwrap();
+
+    // 写盘失败时不留下空分组。
+    service.fail_next_write_at(0);
+    let err = service.add_note_ref(None, &note.id).unwrap_err();
+    assert!(err.to_string().contains("写入失败"), "{err}");
+    assert!(service.list().unwrap().is_empty());
+
+    // 没有分组时创建默认「收纳」分组并引用稳定 ID。
+    let outcome = service.add_note_ref(None, &note.id).unwrap();
+    assert_eq!(outcome.added, 1);
+    let group = outcome.group.unwrap();
+    assert_eq!(group.name, "收纳");
+    assert_eq!(group.note_ids, std::slice::from_ref(&note.id));
+
+    // 分组文件里只有 noteIds，不包含正文副本。
+    let raw = std::fs::read_to_string(
+        store
+            .document_path(&DocumentId::Shelf(group.id.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(raw.contains("noteIds"), "{raw}");
+    assert!(raw.contains(&note.id), "{raw}");
+    assert!(!raw.contains("第一行"), "不能把正文复制进分组文件：{raw}");
+
+    // 同组内去重。
+    let dup = service.add_note_ref(Some(&group.id), &note.id).unwrap();
+    assert_eq!(dup.added, 0);
+    assert_eq!(
+        service.get(&group.id).unwrap().note_ids,
+        std::slice::from_ref(&note.id)
+    );
+
+    // 移除引用不删除原便签。
+    let after_remove = service.remove_note_ref(&group.id, &note.id).unwrap();
+    assert!(after_remove.note_ids.is_empty());
+    assert_eq!(notes.get(&note.id).unwrap().body, "第一行\n第二行");
+
+    // 再次加入后删除整个分组，原便签仍完整保留。
+    let _ = service.add_note_ref(Some(&group.id), &note.id).unwrap();
+    service.delete_group(&group.id).unwrap();
+    assert_eq!(notes.get(&note.id).unwrap().title, "会议纪要");
+    assert_eq!(notes.get(&note.id).unwrap().body, "第一行\n第二行");
+}
+
+#[test]
+fn note_refs_handle_legacy_json_trash_and_missing_safely() {
+    let (_temp, store, service) = service();
+    let notes = crate::notes::NoteCommands::open(store.clone()).unwrap();
+    let note = notes
+        .create(&crate::notes::NoteInput {
+            title: "待归档".into(),
+            body: "正文".into(),
+            tags: Vec::new(),
+            pinned: false,
+        })
+        .unwrap();
+
+    // 旧文件没有 noteIds 仍可打开。
+    let legacy_path = store
+        .document_path(&DocumentId::Shelf("legacy1".into()))
+        .unwrap();
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &legacy_path,
+        r#"{"schemaVersion":1,"id":"legacy1","name":"旧组","order":0,"refs":[]}"#,
+    )
+    .unwrap();
+    let reopened = ShelfService::open_at(store.clone(), || 10).unwrap();
+    assert!(reopened.get("legacy1").unwrap().note_ids.is_empty());
+
+    // 正常 -> 回收站 -> 永久删除：引用安全保留，状态逐级变化。
+    let group = service.create_group("项目").unwrap();
+    service.add_note_ref(Some(&group.id), &note.id).unwrap();
+    let active_lines =
+        crate::panel::shelf_lines_with_notes(&service.get(&group.id).unwrap(), Some(&notes));
+    assert_eq!(active_lines.len(), 1);
+    assert_eq!(active_lines[0].name, "待归档");
+    assert_eq!(
+        active_lines[0].note_status,
+        Some(crate::panel::NoteRefStatus::Active)
+    );
+
+    let trashed = notes.soft_delete(&note.id, note.revision).unwrap();
+    let trash_lines =
+        crate::panel::shelf_lines_with_notes(&service.get(&group.id).unwrap(), Some(&notes));
+    assert_eq!(trash_lines[0].name, "待归档");
+    assert_eq!(
+        trash_lines[0].note_status,
+        Some(crate::panel::NoteRefStatus::Trashed)
+    );
+
+    notes.purge(&note.id, trashed.revision).unwrap();
+    let missing_lines =
+        crate::panel::shelf_lines_with_notes(&service.get(&group.id).unwrap(), Some(&notes));
+    assert_eq!(missing_lines[0].name, "便签");
+    assert_eq!(
+        missing_lines[0].note_status,
+        Some(crate::panel::NoteRefStatus::Missing)
+    );
+
+    // 仍可安全移除失效引用。
+    let cleaned = service.remove_note_ref(&group.id, &note.id).unwrap();
+    assert!(cleaned.note_ids.is_empty());
+
+    // 非法 ID 被拒绝。
+    let err = service
+        .add_note_ref(Some(&group.id), "../escape")
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::shelves::ShelfError::InvalidNoteId { .. }),
+        "{err}"
+    );
+}

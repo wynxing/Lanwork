@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use lanwork_core::apps::{LaunchTarget, launch};
 use lanwork_core::dispatch::{IconCache, IconKey, RgbaImage, UserBatch};
-use lanwork_core::panel::{ItemSelect, LinkedTodo, ShelfLine, passed_drag_threshold};
+use lanwork_core::panel::{
+    ItemSelect, LinkedTodo, NoteRefStatus, ShelfLine, passed_drag_threshold,
+};
 use lanwork_core::shell::path_target;
 use lanwork_core::shelves::{IncomingRef, ShelfCommands};
 use slint::platform::{PointerEventButton, WindowEvent};
@@ -86,8 +88,10 @@ pub(crate) struct RefsView {
     selected: Option<String>,
     /// 选中的是网页引用。路径和网址字符串碰巧相同也不能当成同一条。
     selected_web: bool,
+    /// 选中的是便签引用。
+    selected_note: bool,
     /// 面板多选。`None` 时只按上面的单条锚点画选中，悬浮窗走这一支。
-    marks: Option<Vec<(String, bool)>>,
+    marks: Option<Vec<(String, bool, bool)>>,
     press: Option<Press>,
 }
 
@@ -103,6 +107,7 @@ impl RefsView {
             count: 0,
             selected: None,
             selected_web: false,
+            selected_note: false,
             marks: None,
             press: None,
         }
@@ -120,10 +125,15 @@ impl RefsView {
         self.selected_web
     }
 
+    pub(crate) fn selected_is_note(&self) -> bool {
+        self.selected_note
+    }
+
     /// 换了分组：忘掉选中、按下和已知的存在、图标状态。
     pub(crate) fn clear(&mut self) {
         self.selected = None;
         self.selected_web = false;
+        self.selected_note = false;
         self.marks = None;
         self.press = None;
         self.exists.clear();
@@ -147,36 +157,41 @@ impl RefsView {
         {
             self.selected = Some(line.key.clone());
             self.selected_web = line.web;
+            self.selected_note = line.note;
         }
     }
 
     pub(crate) fn deselect(&mut self) {
         self.selected = None;
         self.selected_web = false;
+        self.selected_note = false;
     }
 
     /// 选中的条目已经不在分组里时取消选中。
     pub(crate) fn keep_selected(&mut self, lines: &[ShelfLine]) {
         let still = self.selected.as_ref().is_some_and(|key| {
-            lines
-                .iter()
-                .any(|line| line.web == self.selected_web && &line.key == key)
+            lines.iter().any(|line| {
+                line.web == self.selected_web && line.note == self.selected_note && &line.key == key
+            })
         });
         if !still {
             self.selected = None;
             self.selected_web = false;
+            self.selected_note = false;
         }
     }
 
     fn same_line(&self, line: &ShelfLine) -> bool {
-        self.selected.as_deref() == Some(line.key.as_str()) && self.selected_web == line.web
+        self.selected.as_deref() == Some(line.key.as_str())
+            && self.selected_web == line.web
+            && self.selected_note == line.note
     }
 
     fn row_selected(&self, line: &ShelfLine) -> bool {
         match &self.marks {
             Some(marks) => marks
                 .iter()
-                .any(|(key, web)| line.web == *web && line.key == *key),
+                .any(|(key, web, note)| line.web == *web && line.note == *note && line.key == *key),
             None => self.same_line(line),
         }
     }
@@ -187,13 +202,13 @@ impl RefsView {
             items
                 .ids
                 .iter()
-                .map(|id| (id.key.clone(), id.web))
+                .map(|id| (id.key.clone(), id.web, id.note))
                 .collect(),
         );
         match items.anchor.as_ref().and_then(|id| {
             lines
                 .iter()
-                .position(|line| line.web == id.web && line.key == id.key)
+                .position(|line| line.web == id.web && line.note == id.note && line.key == id.key)
         }) {
             Some(index) => self.select(lines, to_i32(index)),
             None => self.deselect(),
@@ -205,23 +220,36 @@ impl RefsView {
     }
 
     /// 条目行跟着分组和已知的存在、图标状态重排。行数不变时逐行更新，列表的滚动位置不动。
-    /// 网页行不标「路径不存在」。没有网站图标时图标位留空。
+    /// 网页行不标「路径不存在」。没有网站图标时图标位留空。便签行按引用状态显示「便签」「回收站」或「便签已失效」。
     pub(crate) fn push(&self, lines: &[ShelfLine], data: &ShelvesPageData<'_>) {
         let rows: Vec<ShelfRefRow> = lines
             .iter()
             .map(|line| {
                 let icon = if line.web {
                     self.web_icons.get(&line.key)
+                } else if line.note {
+                    None
                 } else {
                     self.icons.get(&line.key)
+                };
+                let (missing, badge) = if line.note {
+                    match line.note_status {
+                        Some(NoteRefStatus::Active) => (false, "便签"),
+                        Some(NoteRefStatus::Trashed) => (false, "回收站"),
+                        Some(NoteRefStatus::Missing) | None => (true, "便签已失效"),
+                    }
+                } else {
+                    (!line.web && self.is_missing(&line.key), "")
                 };
                 ShelfRefRow {
                     name: line.name.as_str().into(),
                     icon: icon.cloned().unwrap_or_default(),
                     has_icon: icon.is_some(),
-                    missing: !line.web && self.is_missing(&line.key),
+                    missing,
                     web: line.web,
                     folder: line.folder,
+                    note: line.note,
+                    badge: badge.into(),
                     selected: self.row_selected(line),
                 }
             })
@@ -233,12 +261,22 @@ impl RefsView {
         } else {
             self.model.set_vec(rows);
         }
+        let selected_line = lines.iter().find(|line| self.same_line(line));
         let index = lines
             .iter()
             .position(|line| self.same_line(line))
             .map_or(-1, to_i32);
+        let selected_text = match selected_line {
+            Some(line) if line.note => match line.note_status {
+                Some(NoteRefStatus::Active) => format!("便签 · {}", line.name),
+                Some(NoteRefStatus::Trashed) => format!("便签（回收站） · {}", line.name),
+                Some(NoteRefStatus::Missing) | None => "便签已失效".to_owned(),
+            },
+            Some(line) => line.key.clone(),
+            None => String::new(),
+        };
         data.set_selected_ref(index);
-        data.set_selected_path(self.selected.clone().unwrap_or_default().into());
+        data.set_selected_path(selected_text.into());
     }
 
     /// 只给可见的路径行查是否存在和取文件图标。可见的网页行在缓存之外时去取网站图标。
@@ -253,7 +291,7 @@ impl RefsView {
             .iter()
             .skip(self.first)
             .take(self.count.max(1))
-            .filter(|line| !line.web)
+            .filter(|line| !line.web && !line.note)
             .collect();
         let visible_web: Vec<&ShelfLine> = lines
             .iter()
@@ -337,13 +375,15 @@ impl RefsView {
         let line = usize::try_from(index)
             .ok()
             .and_then(|index| lines.get(index));
-        self.press = line.filter(|line| manage || !line.web).map(|line| Press {
-            path: line.key.clone(),
-            index: usize::try_from(index).unwrap_or(0),
-            x,
-            y,
-            manage,
-        });
+        self.press = line
+            .filter(|line| !line.note && (manage || !line.web))
+            .map(|line| Press {
+                path: line.key.clone(),
+                index: usize::try_from(index).unwrap_or(0),
+                x,
+                y,
+                manage,
+            });
     }
 
     pub(crate) fn release(&mut self) {

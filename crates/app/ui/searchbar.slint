@@ -80,6 +80,11 @@ export component SearchBar inherits Window {
     in property <int> end-shortcut;
     // 应用墙打开时结果不显示。窗口由 Rust 隐藏，右侧按钮随窗口离开屏幕，文字留在输入框。
     in property <bool> wall-open: false;
+    // `/note` 快速收集预览：不显示搜索结果，下方只有一行预览和一行错误。
+    in property <bool> capture-active: false;
+    in property <string> capture-kind: "便签";
+    in property <string> capture-title;
+    in property <bool> capture-submittable: false;
 
     callback edited(string);
     callback toggle-wall();
@@ -160,10 +165,12 @@ export component SearchBar inherits Window {
     out property <length> wall-tip-y: wall-tip-on ? min(max(0px, wall-tip-anchor-y), max(0px, root.height - wall-tip-h)) : 0px;
     property <bool> has-list: rows.length > 0;
     property <bool> has-status: status != "";
-    property <bool> show-results: !wall-open && (has-list || has-status);
+    property <bool> show-capture: !wall-open && capture-active;
+    property <bool> show-results: !wall-open && !capture-active && (has-list || has-status);
     property <length> list-height: min(list-content-height, max-list-height);
+    property <length> capture-height: show-capture ? 1px + pad + row-height + pad + (has-status ? 36px : 0px) : 0px;
     property <length> results-height: show-results ? 1px + (has-list ? list-height : 0px) + (has-status ? 36px : 0px) : 0px;
-    property <length> natural-height: input-height + results-height;
+    property <length> natural-height: input-height + (show-capture ? capture-height : results-height);
     property <length> menu-width: 272px;
     property <length> menu-item-h: 36px;
     property <length> menu-pad: 4px;
@@ -321,6 +328,9 @@ export component SearchBar inherits Window {
                 if self.preedit-text != "" {
                     return reject;
                 }
+                if (event.text == Key.Return || event.text == Key.Escape) && event.repeat {
+                    return accept;
+                }
                 if root.removal-open {
                     if root.removal-busy {
                         return accept;
@@ -375,6 +385,9 @@ export component SearchBar inherits Window {
                 if event.modifiers.alt && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.meta
                     && event.text.character-count == 1 && event.text.is-float()
                     && event.text.to-float() >= 1 && event.text.to-float() <= 9 {
+                    if event.repeat {
+                        return accept;
+                    }
                     if root.menu-open {
                         root.menu-shortcut(round(event.text.to-float()));
                     } else {
@@ -407,6 +420,9 @@ export component SearchBar inherits Window {
         }
 
         key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " " || event.text == Key.Escape) && event.repeat {
+                return accept;
+            }
             if event.text == Key.Return || event.text == " " {
                 root.toggle-wall();
                 return accept;
@@ -454,12 +470,98 @@ export component SearchBar inherits Window {
         }
     }
 
-    if show-results: Rectangle {
+    if show-capture || show-results: Rectangle {
         x: 0px;
         y: input-height;
         width: parent.width;
         height: 1px;
         background: divider;
+    }
+
+    if show-capture: Rectangle {
+        x: 0px;
+        y: input-height + 1px + pad;
+        width: parent.width;
+        height: row-height;
+
+        Rectangle {
+            x: 6px;
+            width: parent.width - 12px;
+            height: parent.height;
+            border-radius: 6px;
+            background: root.capture-submittable ? selection-fill : transparent;
+        }
+
+        if root.capture-submittable: Rectangle {
+            x: 6px;
+            y: (parent.height - 16px) / 2;
+            width: 3px;
+            height: 16px;
+            border-radius: 1.5px;
+            background: accent;
+        }
+
+        Glyph {
+            x: 20px;
+            y: (parent.height - 24px) / 2;
+            glyph: 2;
+            ink: ink-secondary;
+            accent: accent;
+        }
+
+        Text {
+            x: 56px;
+            y: 0px;
+            width: max(0px, parent.width - 56px - (root.capture-submittable ? 128px : 72px));
+            height: parent.height;
+            text: root.capture-title;
+            color: root.capture-submittable ? ink : ink-secondary;
+            font-size: 14px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            x: parent.width - 20px - (root.capture-submittable ? 56px : 0px) - 44px;
+            width: 44px;
+            height: parent.height;
+            text: root.capture-kind;
+            color: ink-tertiary;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        if root.capture-submittable: Rectangle {
+            x: parent.width - 20px - 48px;
+            y: (parent.height - 22px) / 2;
+            width: 48px;
+            height: 22px;
+            border-radius: 5px;
+            background: selection-fill;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "Enter";
+                color: ink;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if show-capture && has-status: Text {
+        x: 20px;
+        y: input-height + 1px + pad + row-height + pad;
+        width: max(0px, parent.width - 40px);
+        height: 36px;
+        text: status;
+        color: status-is-error ? critical : ink-secondary;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
     }
 
     list := Flickable {
