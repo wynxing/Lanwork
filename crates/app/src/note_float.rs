@@ -137,12 +137,10 @@ pub(crate) fn open(note_id: &str) -> Result<(), String> {
 }
 
 /// 快速收集已经保存了便签、只差悬浮时用。只重试悬浮，不创建第二篇；仍失败时返回规格里的提示。
-/// 搜索条的收集提交还没有接上，接上之后调用这里。
-#[expect(dead_code, reason = "快速收集的提交还没有接入搜索条")]
 pub(crate) fn open_saved(note_id: &str) -> Result<(), String> {
     open(note_id)
         .or_else(|_| open(note_id))
-        .map_err(|_| "便签已保存，悬浮失败".to_owned())
+        .map_err(|_| lanwork_core::shell::NOTE_FLOAT_FAILED.to_owned())
 }
 
 pub(crate) fn apply_theme(dark: bool) {

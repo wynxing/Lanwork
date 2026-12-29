@@ -115,6 +115,17 @@ impl ShelfService {
         }
     }
 
+    pub(crate) fn check_note_id(&self, id: &str) -> Result<(), ShelfError> {
+        match self
+            .inner
+            .store
+            .document_path(&DocumentId::Note(id.to_owned()))
+        {
+            Ok(_) => Ok(()),
+            Err(_) => Err(ShelfError::InvalidNoteId { id: id.to_owned() }),
+        }
+    }
+
     pub fn create_group(&self, name: &str) -> Result<Shelf, ShelfError> {
         let name = normalize_name(name).ok_or(ShelfError::BlankName)?;
         let _write = lock_mutex(&self.inner.write);
@@ -126,6 +137,7 @@ impl ShelfService {
             name,
             order,
             todo_ids: Vec::new(),
+            note_ids: Vec::new(),
             refs: Vec::new(),
             web_refs: Vec::new(),
             float: None,
@@ -217,6 +229,7 @@ impl ShelfService {
                     name: super::model::DEFAULT_GROUP_NAME.to_owned(),
                     order: next_order(groups.iter().map(|group| group.order))?,
                     todo_ids: Vec::new(),
+                    note_ids: Vec::new(),
                     refs: Vec::new(),
                     web_refs: Vec::new(),
                     float: None,
@@ -312,6 +325,7 @@ impl ShelfService {
                     name: super::model::DEFAULT_GROUP_NAME.to_owned(),
                     order: next_order(groups.iter().map(|group| group.order))?,
                     todo_ids: Vec::new(),
+                    note_ids: Vec::new(),
                     refs: Vec::new(),
                     web_refs: Vec::new(),
                     float: None,
@@ -371,6 +385,76 @@ impl ShelfService {
             return Err(ShelfError::RefNotFound {
                 id: id.to_owned(),
                 path: url.to_owned(),
+            });
+        }
+        self.persist_one(&shelf)?;
+        Ok(shelf)
+    }
+
+    /// 把一篇便签的稳定 ID 引用加入分组。不复制正文，也不删除原文。
+    ///
+    /// `group_id` 为空且当前没有分组时，创建名为「收纳」的分组，和引用同一次写入。
+    /// 同一分组里已经有这篇便签时不新增、不写盘，`added` 为 0。
+    pub fn add_note_ref(
+        &self,
+        group_id: Option<&str>,
+        note_id: &str,
+    ) -> Result<AddRefsOutcome, ShelfError> {
+        if let Some(id) = group_id {
+            self.check_group_id(id)?;
+        }
+        self.check_note_id(note_id)?;
+        let _write = lock_mutex(&self.inner.write);
+        self.ensure_usable()?;
+        let groups = self.groups()?;
+        let shelf = match group_id {
+            Some(id) => self.group(id)?,
+            None if groups.is_empty() => {
+                let id = self.allocate_id()?;
+                Shelf {
+                    id,
+                    name: super::model::DEFAULT_GROUP_NAME.to_owned(),
+                    order: next_order(groups.iter().map(|group| group.order))?,
+                    todo_ids: Vec::new(),
+                    note_ids: Vec::new(),
+                    refs: Vec::new(),
+                    web_refs: Vec::new(),
+                    float: None,
+                    float_dock: None,
+                    float_stack: None,
+                    float_shown: None,
+                }
+            }
+            None => return Err(ShelfError::TargetGroupRequired),
+        };
+        if shelf.note_ids.iter().any(|existing| existing == note_id) {
+            return Ok(AddRefsOutcome {
+                group: Some(shelf),
+                added: 0,
+            });
+        }
+        let mut next = shelf;
+        next.note_ids.push(note_id.to_owned());
+        self.persist_one(&next)?;
+        Ok(AddRefsOutcome {
+            group: Some(next),
+            added: 1,
+        })
+    }
+
+    /// 从分组去掉一条便签引用。不删除原便签。
+    pub fn remove_note_ref(&self, id: &str, note_id: &str) -> Result<Shelf, ShelfError> {
+        self.check_group_id(id)?;
+        self.check_note_id(note_id)?;
+        let _write = lock_mutex(&self.inner.write);
+        self.ensure_usable()?;
+        let mut shelf = self.group(id)?;
+        let before = shelf.note_ids.len();
+        shelf.note_ids.retain(|existing| existing != note_id);
+        if shelf.note_ids.len() == before {
+            return Err(ShelfError::RefNotFound {
+                id: id.to_owned(),
+                path: note_id.to_owned(),
             });
         }
         self.persist_one(&shelf)?;
@@ -1092,7 +1176,7 @@ fn reload_inner(inner: &Inner) -> Result<(), ShelfError> {
     for file in loaded.files {
         match file.value.into_loaded(file.id.clone()) {
             LoadedShelf::Group(shelf) => {
-                cache.groups.insert(shelf.id.clone(), shelf);
+                cache.groups.insert(shelf.id.clone(), *shelf);
             }
             LoadedShelf::Unsupported { found } => {
                 cache.skipped.insert(file.id, found);

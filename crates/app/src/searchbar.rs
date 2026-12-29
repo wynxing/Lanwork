@@ -1,7 +1,7 @@
 //! 搜索条窗口：热键显示与收起、输入交给查询调度、结果列表和打开动作。
 //! 右侧按钮打开应用墙（`appwall`）。应用墙打开时这个窗口隐藏，文字留在输入框。
 //!
-//! 待办和便签结果的落点是面板（`panel`）；便签结果的 Ctrl+Enter 悬浮（`note_float`）。快速收集的预览和提交不在这里。
+//! 待办和便签结果的落点是面板（`panel`）；便签结果的 Ctrl+Enter 悬浮（`note_float`）。`/note` 快速收集在这里接通预览和提交。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,15 +21,18 @@ use lanwork_core::dispatch::{
     USAGE_SAVE_DELAY, UsageKey, ViewPhase,
 };
 use lanwork_core::panel::PanelTarget;
-use lanwork_core::search::{classify_prefix, folder_tab_target, looks_like_local_path};
+use lanwork_core::search::{
+    PrefixClass, classify_prefix, folder_tab_target, looks_like_local_path,
+};
 use lanwork_core::shell::{
-    AppMenuAction, BAR_WIDTH, Backdrop, EnterChord, EscapeAction, HoverArm, MonitorArea,
-    PointerPos, ROW_HEIGHT, ResultMenuAction, RowAction, WorkArea, app_menu_command,
-    app_result_menu, caret_at_end, draws_type_glyph, escape_action, group_label, hover_row,
-    is_path_feedback, location_always_shown, match_span, max_results_height, menu_index,
-    monitor_at, move_selection, path_target, place_bar, pointed_row, result_menu, row_action,
-    row_offsets, selection_after_refresh, shelf_pick_menu, shortcut_rows_for, shortcut_target,
-    solid_rgb, status_line, text_after_hide, to_physical,
+    AppMenuAction, BAR_WIDTH, Backdrop, CaptureSubmitPlan, EnterChord, EscapeAction, HoverArm,
+    MonitorArea, NOTE_CAPTURE_LABEL, PendingNoteFloat, PointerPos, ROW_HEIGHT, ResultMenuAction,
+    RowAction, WorkArea, app_menu_command, app_result_menu, caret_at_end, draws_type_glyph,
+    escape_action, group_label, hover_row, is_path_feedback, location_always_shown, match_span,
+    max_results_height, menu_index, monitor_at, move_selection, note_body_copyable,
+    note_capture_preview, note_result_menu, path_target, place_bar, pointed_row, result_menu,
+    row_action, row_offsets, selection_after_refresh, shelf_pick_menu, shortcut_rows_for,
+    shortcut_target, solid_rgb, status_line, text_after_hide, to_physical,
 };
 use lanwork_core::shelves::IncomingRef;
 use lanwork_core::storage::Store;
@@ -211,6 +214,7 @@ pub(crate) fn install(
         app_plan: None,
         removal: None,
         removal_lines,
+        pending_note: PendingNoteFloat::default(),
     };
     BAR.with(|cell| *cell.borrow_mut() = Some(bar));
 }
@@ -341,6 +345,8 @@ struct Bar {
     app_plan: Option<RemovalPlan>,
     removal: Option<RemovalDialog>,
     removal_lines: Rc<VecModel<RemovalLine>>,
+    /// `/note` 快速收集的提交中状态和「已保存但悬浮失败」重试记录。
+    pending_note: PendingNoteFloat,
     /// 拖动过程中，包括循环结束后留给迟到失焦的那两轮。
     dragging: bool,
     /// 这次按下时的左上角。松开后没变就不写配置。
@@ -438,7 +444,12 @@ impl Bar {
             .window()
             .set_position(slint::PhysicalPosition::new(origin.0, origin.1));
         self.refresh_backdrop();
-        self.error = None;
+        let current_text = self.ui.get_text().to_string();
+        self.sync_capture_preview(&current_text);
+        self.error = self
+            .pending_note
+            .error_after_reopen(&current_text)
+            .map(str::to_owned);
         self.status_note = None;
         self.push_status();
         self.marks.borrow_mut().hot_start = Some(received_ns);
@@ -636,9 +647,27 @@ impl Bar {
     }
 
     fn edited(&mut self, text: &str) {
+        self.pending_note.sync_input(text);
+        self.sync_capture_preview(text);
         self.error = None;
         self.status_note = None;
         self.submit(text);
+    }
+
+    fn sync_capture_preview(&self, text: &str) {
+        match note_capture_preview(text) {
+            Some(preview) => {
+                self.ui.set_capture_active(true);
+                self.ui.set_capture_kind(NOTE_CAPTURE_LABEL.into());
+                self.ui.set_capture_title(preview.title.into());
+                self.ui.set_capture_submittable(preview.submittable);
+            }
+            None => {
+                self.ui.set_capture_active(false);
+                self.ui.set_capture_title("".into());
+                self.ui.set_capture_submittable(false);
+            }
+        }
     }
 
     fn toggle_wall(&mut self) {
@@ -751,6 +780,8 @@ impl Bar {
         match escape_action(&text) {
             EscapeAction::Hide => self.hide(),
             EscapeAction::Clear => {
+                self.pending_note.sync_input("");
+                self.sync_capture_preview("");
                 self.ui.set_text("".into());
                 self.error = None;
                 self.status_note = None;
@@ -779,8 +810,11 @@ impl Bar {
         }
     }
 
-    /// 后台线程送来的图标和文件结果。旧序号的结果丢掉。
+    /// 后台线程送来的图标和文件结果。旧序号的结果丢掉，收集模式下不覆盖草稿和预览。
     fn receive(&mut self, view: Option<QueryView>, icons: Vec<(IconKey, RgbaImage)>) {
+        if self.phase == ViewPhase::Capture {
+            return;
+        }
         for (key, image) in icons {
             self.icons.insert(key, to_image(&image));
         }
@@ -963,6 +997,9 @@ impl Bar {
             self.menu_shortcut(i32::try_from(digit).unwrap_or(0));
             return;
         }
+        if classify_prefix(&self.ui.get_text()).is_capture() {
+            return;
+        }
         if let Some(index) = shortcut_target(self.shortcut_range(), digit) {
             self.selected = index;
             self.ui
@@ -1066,6 +1103,41 @@ impl Bar {
             self.show_menu(shown, x, y);
             return;
         }
+        if let RowDetail::Note { id } = &detail {
+            let note = self.dispatch.note_commands().get(id).ok();
+            let (body_copyable, usable) = match note {
+                Some(note) if !note.is_deleted() => (note_body_copyable(&note.body), true),
+                _ => (false, false),
+            };
+            let can_add = usable && self.dispatch.shelf_commands().is_some();
+            let items = if usable {
+                note_result_menu(id, body_copyable, can_add)
+            } else {
+                note_result_menu("", false, false)
+            };
+            self.app_plan = None;
+            self.selected = index;
+            self.ui
+                .set_selected(i32::try_from(self.selected).unwrap_or(0));
+            self.menu_row = Some(index);
+            self.menu_commands = items
+                .iter()
+                .map(|item| MenuCommand {
+                    action: MenuAction::Result(item.action),
+                    enabled: item.enabled,
+                })
+                .collect();
+            let shown: Vec<BarMenuItem> = items
+                .into_iter()
+                .map(|item| BarMenuItem {
+                    label: item.label.into(),
+                    hint: item.hint.into(),
+                    enabled: item.enabled,
+                })
+                .collect();
+            self.show_menu(shown, x, y);
+            return;
+        }
         self.app_plan = None;
         let Some(items) = result_menu(&detail) else {
             return;
@@ -1149,6 +1221,10 @@ impl Bar {
             }
             ResultMenuAction::CopyFile => {
                 self.copy_file();
+                false
+            }
+            ResultMenuAction::CopyNoteBody => {
+                self.copy_note_body();
                 false
             }
             ResultMenuAction::CopyUrl => {
@@ -1256,7 +1332,11 @@ impl Bar {
     }
 
     fn add_to_shelf(&mut self, group_id: Option<String>) {
-        let Some((path, folder)) = self.menu_path() else {
+        let Some(detail) = self
+            .menu_row
+            .and_then(|index| self.results.get(index))
+            .map(|row| row.detail.clone())
+        else {
             self.close_menu();
             return;
         };
@@ -1264,18 +1344,89 @@ impl Bar {
             self.fail_menu("收纳服务没有打开");
             return;
         };
-        match shelves.add_refs(group_id.as_deref(), &[IncomingRef { path, folder }]) {
-            Ok(_) => self.note_shelf_added(),
-            Err(err) => self.fail_menu(&err.to_string()),
+        match detail {
+            RowDetail::File { path } => {
+                match shelves.add_refs(
+                    group_id.as_deref(),
+                    &[IncomingRef {
+                        path,
+                        folder: false,
+                    }],
+                ) {
+                    Ok(_) => self.note_shelf_added(None),
+                    Err(err) => self.fail_menu(&err.to_string()),
+                }
+            }
+            RowDetail::Folder { path } => {
+                match shelves.add_refs(group_id.as_deref(), &[IncomingRef { path, folder: true }]) {
+                    Ok(_) => self.note_shelf_added(None),
+                    Err(err) => self.fail_menu(&err.to_string()),
+                }
+            }
+            RowDetail::Note { id } => {
+                match self.dispatch.note_commands().get(&id) {
+                    Ok(note) if note.is_deleted() => {
+                        self.fail_menu("便签在回收站");
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.fail_menu(&err.to_string());
+                        return;
+                    }
+                }
+                match shelves.add_note_ref(group_id.as_deref(), &id) {
+                    Ok(outcome) => {
+                        let status = if outcome.added > 0 {
+                            "已加入收纳"
+                        } else {
+                            "已在收纳中"
+                        };
+                        self.note_shelf_added(Some(status));
+                    }
+                    Err(err) => self.fail_menu(&err.to_string()),
+                }
+            }
+            _ => self.close_menu(),
         }
     }
 
-    fn note_shelf_added(&mut self) {
+    fn note_shelf_added(&mut self, note: Option<&str>) {
         self.error = None;
+        self.status_note = note.map(str::to_owned);
         let text = self.ui.get_text().to_string();
         self.close_menu();
         self.submit(&text);
         self.push_status();
+    }
+
+    fn copy_note_body(&mut self) {
+        let id = self.menu_row.and_then(|index| {
+            self.results.get(index).and_then(|row| match &row.detail {
+                RowDetail::Note { id } => Some(id.clone()),
+                _ => None,
+            })
+        });
+        let Some(id) = id else {
+            self.close_menu();
+            return;
+        };
+        let note = match self.dispatch.note_commands().get(&id) {
+            Ok(note) => note,
+            Err(err) => {
+                self.fail_menu(&err.to_string());
+                return;
+            }
+        };
+        if note.is_deleted() {
+            self.fail_menu("便签在回收站");
+            return;
+        }
+        if !note_body_copyable(&note.body) {
+            self.fail_menu("便签正文为空");
+            return;
+        }
+        self.copy_text(&note.body);
     }
 
     fn copy_path(&mut self) {
@@ -1700,7 +1851,13 @@ impl Bar {
         if self.ui.get_menu_open() || !self.ui.get_preedit().is_empty() || self.launching {
             return;
         }
-        let text = self.ui.get_text();
+        let text = self.ui.get_text().to_string();
+        if matches!(classify_prefix(&text), PrefixClass::NoteCapture(_)) {
+            if chord == EnterChord::Plain {
+                self.submit_capture(&text);
+            }
+            return;
+        }
         if classify_prefix(&text).is_capture() {
             return;
         }
@@ -1716,6 +1873,50 @@ impl Bar {
         let usage = row.usage.clone();
         let query = self.view_text.clone();
         self.perform(action, usage, query);
+    }
+
+    fn submit_capture(&mut self, text: &str) {
+        let note_id = match self.pending_note.begin_submit(text) {
+            CaptureSubmitPlan::Ignore => return,
+            CaptureSubmitPlan::RetryFloat { note_id } => note_id,
+            CaptureSubmitPlan::CreateAndFloat { title } => {
+                let input = lanwork_core::notes::NoteInput {
+                    title,
+                    body: String::new(),
+                    tags: Vec::new(),
+                    pinned: false,
+                };
+                match self.dispatch.note_commands().create(&input) {
+                    Ok(note) => note.id,
+                    Err(err) => {
+                        let outcome = self.pending_note.finish_create_failed(err.to_string());
+                        self.store.log_warn(&format!("快速收集便签保存失败：{err}"));
+                        self.error = outcome.error;
+                        self.status_note = None;
+                        self.push_status();
+                        return;
+                    }
+                }
+            }
+        };
+        match crate::note_float::open_saved(&note_id) {
+            Ok(()) => {
+                let _ = self.pending_note.finish_success();
+                self.error = None;
+                self.status_note = None;
+                self.sync_capture_preview("");
+                self.ui.set_text("".into());
+                self.submit("");
+                self.hide();
+            }
+            Err(_) => {
+                let outcome = self.pending_note.finish_float_failed(text, note_id);
+                self.store.log_warn("快速收集便签已保存，悬浮失败");
+                self.error = outcome.error;
+                self.status_note = None;
+                self.push_status();
+            }
+        }
     }
 
     fn perform(&mut self, action: RowAction, usage: UsageKey, query: String) {

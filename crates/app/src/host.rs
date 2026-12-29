@@ -200,6 +200,7 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
     if let Some(shelves) = &shelves {
         shelf_float::install(
             shelves.clone(),
+            notes.clone(),
             todos.clone(),
             Arc::clone(&icons),
             store.clone(),
@@ -380,6 +381,8 @@ fn watch_changes(tray: &Tray, todos: &TodoCommands, store: &Store) {
                 let id = event.id.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     panel::on_notes_changed();
+                    panel::on_shelves_changed();
+                    shelf_float::on_changed();
                     note_float::on_note_changed(&id);
                 });
                 continue;

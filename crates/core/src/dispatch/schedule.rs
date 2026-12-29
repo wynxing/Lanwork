@@ -417,6 +417,11 @@ impl Dispatch {
         storage::lock_mutex(&self.inner).shelves.clone()
     }
 
+    /// 搜索条快速收集和结果菜单共用的那一份便签命令。
+    pub fn note_commands(&self) -> NoteCommands {
+        storage::lock_mutex(&self.inner).notes.clone()
+    }
+
     /// 按启动目标隐藏，并写入 `user-apps.json`。写盘失败时把内存改回去。
     pub fn hide_app(&self, key: &str) -> Result<(), String> {
         let mut apps = storage::lock_mutex(&self.apps);
@@ -2129,6 +2134,129 @@ mod tests {
         assert_eq!(
             plain2.view.file_unavailable,
             Some(crate::files::FILE_INDEX_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn capture_mode_skips_file_search_and_rejects_stale_results() {
+        struct CountingFiles(Arc<AtomicU64>);
+        impl FileLookup for CountingFiles {
+            fn query(&mut self, sequence: u64, _text: &str) -> FileQueryResult {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                FileQueryResult {
+                    sequence,
+                    everything: EverythingStatus::Ready,
+                    windows_search: WindowsSearchStatus::NotChecked,
+                    source: FileSource::Everything,
+                    hits: vec![FileHit {
+                        name: "notes.txt".to_owned(),
+                        path: r"C:\Work\notes.txt".to_owned(),
+                        kind: FileKind::File,
+                    }],
+                }
+            }
+        }
+
+        let temp = TempDir::new();
+        let store = Store::open(StorePaths {
+            data_dir: temp.path.join("data"),
+            cache_dir: temp.path.join("cache"),
+            user_profile: temp.path.join("profile"),
+            local_app_data: temp.path.join("local"),
+        })
+        .unwrap();
+        let todos = TodoCommands::open(store.clone());
+        todos.boot().unwrap();
+        let notes = NoteCommands::open(store.clone()).unwrap();
+        let active = notes
+            .create(&NoteInput {
+                title: "notes 标题".into(),
+                body: "第一行\n第二行关键".into(),
+                tags: Vec::new(),
+                pinned: false,
+            })
+            .unwrap();
+        let trashed = notes
+            .create(&NoteInput {
+                title: "回收站 notes".into(),
+                body: "不应出现".into(),
+                tags: Vec::new(),
+                pinned: false,
+            })
+            .unwrap();
+        notes.soft_delete(&trashed.id, trashed.revision).unwrap();
+
+        let file_calls = Arc::new(AtomicU64::new(0));
+        let now = Arc::new(AtomicU64::new(0));
+        let dispatch = Dispatch::new(
+            store,
+            Services {
+                todos,
+                notes: notes.clone(),
+                shelves: None,
+            },
+            Sides {
+                apps: NoApps,
+                files: CountingFiles(Arc::clone(&file_calls)),
+                clock: SharedClock(Arc::clone(&now)),
+                icons: MissingIcons,
+            },
+        );
+        dispatch.build().unwrap();
+
+        // 先发起普通搜索（`/notes` 仍是搜索，不进入收集模式），再验证便签检索排除回收站。
+        let search = dispatch.submit(Surface::SearchBar, "/notes").unwrap();
+        assert_eq!(search.phase, super::super::model::ViewPhase::Results);
+        let old_seq = search.sequence.expect("search sequence");
+
+        let note_search = dispatch.submit(Surface::SearchBar, "notes").unwrap();
+        assert_eq!(note_search.phase, super::super::model::ViewPhase::Results);
+        assert!(
+            note_search
+                .rows
+                .iter()
+                .any(|row| matches!(&row.detail, RowDetail::Note { id } if id == &active.id))
+        );
+        assert!(
+            !note_search
+                .rows
+                .iter()
+                .any(|row| matches!(&row.detail, RowDetail::Note { id } if id == &trashed.id)),
+            "回收站便签不应出现在搜索结果"
+        );
+
+        let capture = dispatch
+            .submit(Surface::SearchBar, "/note 会议纪要")
+            .unwrap();
+        assert_eq!(capture.phase, super::super::model::ViewPhase::Capture);
+        assert!(capture.sequence.is_none());
+        assert!(capture.rows.is_empty());
+        assert!(!dispatch.accepts(old_seq));
+
+        now.store(FILE_DELAY_NS * 2, Ordering::Relaxed);
+        let report = dispatch.poll().unwrap();
+        assert!(!report.sent);
+        assert_eq!(file_calls.load(Ordering::Relaxed), 0);
+
+        // `/notes` 仍走正常搜索并触发文件查询。
+        let back = dispatch.submit(Surface::SearchBar, "/notes").unwrap();
+        assert_eq!(back.phase, super::super::model::ViewPhase::Results);
+        now.store(FILE_DELAY_NS * 4, Ordering::Relaxed);
+        let report = dispatch.poll().unwrap();
+        assert!(report.sent && report.accepted);
+        assert_eq!(file_calls.load(Ordering::Relaxed), 1);
+
+        // 多行正文命中返回对应行。
+        let body_hit = dispatch.submit(Surface::SearchBar, "第二行关键").unwrap();
+        let row = body_hit
+            .rows
+            .iter()
+            .find(|row| matches!(&row.detail, RowDetail::Note { id } if id == &active.id))
+            .expect("body hit");
+        assert_eq!(row.location, "第二行关键");
+        assert_eq!(
+            dispatch.note_commands().get(&active.id).unwrap().body,
+            "第一行\n第二行关键"
         );
     }
 }

@@ -9,7 +9,8 @@ use crate::apps::{
     shortcut_target_folder, supports_run_as_admin,
 };
 use crate::dispatch::{FileProgress, RowDetail, SearchGroup, SearchRow, UsageKey, ViewPhase};
-use crate::search::classify_prefix;
+use crate::notes::display_title;
+use crate::search::{PrefixClass, classify_prefix};
 use crate::shelves::DEFAULT_GROUP_NAME;
 
 /// `DWMWA_SYSTEMBACKDROP_TYPE` 从这个 build 起可用。不是产品最低版本。
@@ -574,6 +575,8 @@ pub enum ResultMenuAction {
     /// 换成收纳分组列表，由用户选一个分组。
     AddToShelf,
     FloatNote,
+    /// 把便签正文原文放进剪贴板（保留多行）。
+    CopyNoteBody,
     CopyUrl,
 }
 
@@ -646,12 +649,7 @@ pub fn result_menu(detail: &RowDetail) -> Option<Vec<ResultMenuItem>> {
                 .collect(),
         ),
         RowDetail::File { path } | RowDetail::Folder { path } => Some(path_menu(path).to_vec()),
-        RowDetail::Note { id } => Some(vec![ResultMenuItem {
-            action: ResultMenuAction::FloatNote,
-            label: "悬浮",
-            hint: "Alt+1",
-            enabled: !id.is_empty(),
-        }]),
+        RowDetail::Note { id } => Some(note_result_menu(id, !id.is_empty(), true)),
         RowDetail::Web { url } => Some(vec![ResultMenuItem {
             action: ResultMenuAction::CopyUrl,
             label: "复制网址",
@@ -699,6 +697,173 @@ fn path_menu(path: &str) -> [ResultMenuItem; 4] {
 
 fn text_usable(text: &str) -> bool {
     !text.is_empty() && !text.contains('\0')
+}
+
+/// 快速收集预览里的对象类型文字。
+pub const NOTE_CAPTURE_LABEL: &str = "便签";
+
+/// 便签已经保存，但悬浮窗两次都没能打开时显示的状态文字。
+pub const NOTE_FLOAT_FAILED: &str = "便签已保存，悬浮失败";
+
+/// 快速收集便签时的单行预览。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteCapturePreview {
+    pub title: String,
+    pub submittable: bool,
+}
+
+/// 按当前输入计算 `/note` 快速收集预览。非 `/note` 输入返回 `None`。
+#[must_use]
+pub fn note_capture_preview(input: &str) -> Option<NoteCapturePreview> {
+    match classify_prefix(input) {
+        PrefixClass::NoteCapture(capture) => Some(NoteCapturePreview {
+            title: display_title(capture.remainder()).to_owned(),
+            submittable: capture.submittable(),
+        }),
+        PrefixClass::Empty | PrefixClass::Search | PrefixClass::TodoCapture(_) => None,
+    }
+}
+
+/// 便签正文是否可复制。空字符串或只有空白时为假。
+#[must_use]
+pub fn note_body_copyable(body: &str) -> bool {
+    !body.trim().is_empty()
+}
+
+/// 便签结果的右键菜单。顺序：悬浮、复制正文、加入收纳…。
+#[must_use]
+pub fn note_result_menu(
+    id: &str,
+    body_copyable: bool,
+    can_add_to_shelf: bool,
+) -> Vec<ResultMenuItem> {
+    let valid = text_usable(id);
+    vec![
+        ResultMenuItem {
+            action: ResultMenuAction::FloatNote,
+            label: "悬浮",
+            hint: "Alt+1",
+            enabled: valid,
+        },
+        ResultMenuItem {
+            action: ResultMenuAction::CopyNoteBody,
+            label: "复制正文",
+            hint: "Alt+2",
+            enabled: valid && body_copyable,
+        },
+        ResultMenuItem {
+            action: ResultMenuAction::AddToShelf,
+            label: "加入收纳…",
+            hint: "Alt+3",
+            enabled: valid && can_add_to_shelf,
+        },
+    ]
+}
+
+/// `/note` 提交计划。保证已保存但悬浮失败后，再次按 Enter 只重试打开窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureSubmitPlan {
+    Ignore,
+    CreateAndFloat { title: String },
+    RetryFloat { note_id: String },
+}
+
+/// `/note` 提交结束后的界面动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSubmitOutcome {
+    pub clear_and_hide: bool,
+    pub error: Option<String>,
+}
+
+/// 跟踪 `/note` 快速收集的提交中状态，以及「已保存但悬浮失败」的便签 ID。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingNoteFloat {
+    saved: Option<(String, String)>,
+    in_flight: bool,
+}
+
+impl PendingNoteFloat {
+    #[must_use]
+    pub const fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    #[must_use]
+    pub fn saved_id_for(&self, input: &str) -> Option<&str> {
+        self.saved
+            .as_ref()
+            .filter(|(saved_text, _)| saved_text == input)
+            .map(|(_, id)| id.as_str())
+    }
+
+    /// 输入文字变了，丢掉先前未完成悬浮的记录，避免新草稿误开旧便签。
+    pub fn sync_input(&mut self, input: &str) {
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|(saved_text, _)| saved_text != input)
+        {
+            self.saved = None;
+        }
+    }
+
+    /// 开始一次 `/note` 提交。进行中、非 `/note`、或只有空白时返回 `Ignore`。
+    pub fn begin_submit(&mut self, input: &str) -> CaptureSubmitPlan {
+        if self.in_flight {
+            return CaptureSubmitPlan::Ignore;
+        }
+        let PrefixClass::NoteCapture(capture) = classify_prefix(input) else {
+            return CaptureSubmitPlan::Ignore;
+        };
+        if !capture.submittable() {
+            return CaptureSubmitPlan::Ignore;
+        }
+        self.in_flight = true;
+        if let Some((saved_text, note_id)) = &self.saved
+            && saved_text == input
+        {
+            return CaptureSubmitPlan::RetryFloat {
+                note_id: note_id.clone(),
+            };
+        }
+        self.saved = None;
+        CaptureSubmitPlan::CreateAndFloat {
+            title: capture.remainder().to_owned(),
+        }
+    }
+
+    pub fn finish_create_failed(&mut self, error: String) -> CaptureSubmitOutcome {
+        self.in_flight = false;
+        self.saved = None;
+        CaptureSubmitOutcome {
+            clear_and_hide: false,
+            error: Some(error),
+        }
+    }
+
+    pub fn finish_float_failed(&mut self, input: &str, note_id: String) -> CaptureSubmitOutcome {
+        self.in_flight = false;
+        self.saved = Some((input.to_owned(), note_id));
+        CaptureSubmitOutcome {
+            clear_and_hide: false,
+            error: Some(NOTE_FLOAT_FAILED.to_owned()),
+        }
+    }
+
+    pub fn finish_success(&mut self) -> CaptureSubmitOutcome {
+        self.in_flight = false;
+        self.saved = None;
+        CaptureSubmitOutcome {
+            clear_and_hide: true,
+            error: None,
+        }
+    }
+
+    /// 收起再打开时，如果草稿仍对应「已保存但悬浮失败」的那篇，继续显示重试提示。
+    #[must_use]
+    pub fn error_after_reopen(&self, input: &str) -> Option<&'static str> {
+        self.saved_id_for(input).map(|_| NOTE_FLOAT_FAILED)
+    }
 }
 
 /// 加入收纳时的分组列表。还没有分组时只有一行「收纳」，`group_id` 为空。
@@ -2085,10 +2250,18 @@ mod tests {
         assert!(root[1].enabled && root[2].enabled && root[3].enabled);
 
         let note = result_menu(&RowDetail::Note { id: "n1".into() }).expect("note");
-        assert_eq!(note.len(), 1);
+        assert_eq!(note.len(), 3);
         assert_eq!(
             (note[0].action, note[0].label, note[0].hint, note[0].enabled),
             (ResultMenuAction::FloatNote, "悬浮", "Alt+1", true)
+        );
+        assert_eq!(
+            (note[1].action, note[1].label, note[1].hint, note[1].enabled),
+            (ResultMenuAction::CopyNoteBody, "复制正文", "Alt+2", true)
+        );
+        assert_eq!(
+            (note[2].action, note[2].label, note[2].hint, note[2].enabled),
+            (ResultMenuAction::AddToShelf, "加入收纳…", "Alt+3", true)
         );
         let web = result_menu(&RowDetail::Web {
             url: "https://example.com".into(),
@@ -2183,5 +2356,116 @@ mod tests {
         assert!(!caret_at_end("中", 1));
         assert!(caret_at_end("", 0));
         assert!(!caret_at_end("ab", -1));
+    }
+
+    #[test]
+    fn note_capture_preview_and_retry_state_handle_all_cases() {
+        assert_eq!(note_capture_preview(""), None);
+        assert_eq!(note_capture_preview("/notes"), None);
+        assert_eq!(note_capture_preview("/notes abc"), None);
+        assert_eq!(note_capture_preview("+ 待办"), None);
+        assert_eq!(
+            note_capture_preview("/note"),
+            Some(NoteCapturePreview {
+                title: "无标题".into(),
+                submittable: false,
+            })
+        );
+        assert_eq!(
+            note_capture_preview("/note   \t\u{3000}"),
+            Some(NoteCapturePreview {
+                title: "无标题".into(),
+                submittable: false,
+            })
+        );
+        assert_eq!(
+            note_capture_preview("/note 会议纪要"),
+            Some(NoteCapturePreview {
+                title: "会议纪要".into(),
+                submittable: true,
+            })
+        );
+
+        let mut pending = PendingNoteFloat::default();
+        assert_eq!(pending.begin_submit("/note"), CaptureSubmitPlan::Ignore);
+        assert_eq!(
+            pending.begin_submit("/note   \t"),
+            CaptureSubmitPlan::Ignore
+        );
+        assert_eq!(pending.begin_submit("/notes"), CaptureSubmitPlan::Ignore);
+
+        assert_eq!(
+            pending.begin_submit("/note 会议纪要"),
+            CaptureSubmitPlan::CreateAndFloat {
+                title: "会议纪要".into()
+            }
+        );
+        assert!(pending.is_in_flight());
+        assert_eq!(
+            pending.begin_submit("/note 会议纪要"),
+            CaptureSubmitPlan::Ignore,
+            "提交进行中重复按 Enter 不创建第二篇"
+        );
+        let save_fail = pending.finish_create_failed("磁盘已满".into());
+        assert!(!save_fail.clear_and_hide);
+        assert_eq!(save_fail.error.as_deref(), Some("磁盘已满"));
+        assert_eq!(pending.saved_id_for("/note 会议纪要"), None);
+
+        assert_eq!(
+            pending.begin_submit("/note 会议纪要"),
+            CaptureSubmitPlan::CreateAndFloat {
+                title: "会议纪要".into()
+            }
+        );
+        let float_fail = pending.finish_float_failed("/note 会议纪要", "n42".into());
+        assert!(!float_fail.clear_and_hide);
+        assert_eq!(float_fail.error.as_deref(), Some(NOTE_FLOAT_FAILED));
+        assert_eq!(
+            pending.error_after_reopen("/note 会议纪要"),
+            Some(NOTE_FLOAT_FAILED)
+        );
+        assert_eq!(
+            pending.begin_submit("/note 会议纪要"),
+            CaptureSubmitPlan::RetryFloat {
+                note_id: "n42".into()
+            },
+            "已保存但悬浮失败时再按 Enter 只重试打开窗口"
+        );
+        let ok = pending.finish_success();
+        assert!(ok.clear_and_hide);
+        assert!(ok.error.is_none());
+        assert_eq!(pending.saved_id_for("/note 会议纪要"), None);
+
+        // 修改草稿后清除旧的重试 ID。
+        let _ = pending.begin_submit("/note 旧标题");
+        let _ = pending.finish_float_failed("/note 旧标题", "n99".into());
+        pending.sync_input("/note 新标题");
+        assert_eq!(pending.saved_id_for("/note 旧标题"), None);
+        assert_eq!(
+            pending.begin_submit("/note 新标题"),
+            CaptureSubmitPlan::CreateAndFloat {
+                title: "新标题".into()
+            }
+        );
+    }
+
+    #[test]
+    fn note_result_menu_respects_copyable_and_shelf_flags() {
+        assert!(!note_body_copyable(""));
+        assert!(!note_body_copyable("  \n\t "));
+        assert!(note_body_copyable("第一行\n第二行"));
+
+        let empty_body = note_result_menu("n1", false, true);
+        assert!(empty_body[0].enabled);
+        assert!(!empty_body[1].enabled);
+        assert!(empty_body[2].enabled);
+
+        let no_shelf = note_result_menu("n1", true, false);
+        assert!(no_shelf[0].enabled);
+        assert!(no_shelf[1].enabled);
+        assert!(!no_shelf[2].enabled);
+
+        let invalid = note_result_menu("", true, true);
+        assert!(invalid.iter().all(|item| !item.enabled));
     }
 }

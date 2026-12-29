@@ -80,8 +80,9 @@ pub use shelf_dnd::{
     continue_drag, drop_effect, passed_drag_threshold,
 };
 pub use shelf_page::{
-    GroupRow, LinkedTodo, ShelfLine, TodoChoice, first_group_for_todo, group_rows, linked_todo_ids,
-    linked_todos, pick_selection, reordered_group_ids, shelf_lines, todo_choices, visible_paths,
+    GroupRow, LinkedTodo, NoteRefStatus, ShelfLine, TodoChoice, first_group_for_todo, group_rows,
+    linked_todo_ids, linked_todos, pick_selection, reordered_group_ids, shelf_lines,
+    shelf_lines_with_notes, todo_choices, visible_paths,
 };
 pub use shelf_select::{
     DOUBLE_CLICK, GROUP_ROW_PLAIN, GROUP_ROW_WITH_TODO, GroupMods, GroupPick, GroupSelect,

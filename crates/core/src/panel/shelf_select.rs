@@ -8,11 +8,12 @@
 
 use std::time::Duration;
 
-/// 分组里的一条引用。`web` 为真时 `key` 是保存的网址，否则是保存的路径。
+/// 分组里的一条引用。`web` 为真时 `key` 是保存的网址；`note` 为真时 `key` 是便签 id；否则是保存的路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfItemId {
     pub key: String,
     pub web: bool,
+    pub note: bool,
 }
 
 /// 当前分组里选中的引用。`ids` 按列表顺序，不是按点击顺序。
@@ -503,6 +504,7 @@ mod tests {
         ShelfItemId {
             key: key.to_owned(),
             web,
+            note: false,
         }
     }
 

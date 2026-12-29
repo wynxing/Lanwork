@@ -23,6 +23,10 @@ export struct ShelfRefRow {
     web: bool,
     // 路径引用里的文件夹。
     folder: bool,
+    // 便签引用（稳定 ID 引用，不复制正文）。
+    note: bool,
+    // 副状态文字（例如「便签」「回收站」「便签已失效」）。空时沿用缺省文案。
+    badge: string,
     // 当前分组里这一条是否在选择中。悬浮窗不用。
     selected: bool,
 }
@@ -405,7 +409,7 @@ export component RefsList inherits Rectangle {
                 image-fit: contain;
             }
 
-            if !item.has-icon && !item.web: Path {
+            if !item.has-icon && !item.web && !item.note: Path {
                 x: (parent.width - 28px) / 2;
                 y: 32px;
                 width: 28px;
@@ -416,6 +420,19 @@ export component RefsList inherits Rectangle {
                 stroke: item.missing ? c.tertiary : c.secondary;
                 stroke-width: 1.5px;
                 commands: item.folder ? "M3.5 6.5v12h17v-10h-9l-2-2z" : "M6 3.5h8l4.5 4.5v12.5h-12.5z M14 3.5v4.5h4.5";
+            }
+
+            if !item.has-icon && item.note: Path {
+                x: (parent.width - 28px) / 2;
+                y: 32px;
+                width: 28px;
+                height: 28px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: transparent;
+                stroke: item.missing ? c.critical : c.secondary;
+                stroke-width: 1.5px;
+                commands: "M8 4.5h12v9 M4 8h12v11h-12z M6.5 11.5h7 M6.5 14.5h4.5";
             }
 
             Text {
@@ -431,12 +448,12 @@ export component RefsList inherits Rectangle {
                 overflow: elide;
             }
 
-            if item.missing || (item.web && !item.has-icon): Text {
+            if item.missing || item.badge != "" || (item.web && !item.has-icon): Text {
                 x: 10px;
                 y: 96px;
                 width: parent.width - 20px;
                 height: 18px;
-                text: item.missing ? "路径不存在" : "网页";
+                text: item.badge != "" ? item.badge : item.missing ? "路径不存在" : "网页";
                 color: item.missing ? c.critical : c.tertiary;
                 font-size: 12px;
                 horizontal-alignment: center;
