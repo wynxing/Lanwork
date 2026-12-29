@@ -13,14 +13,14 @@
    - 若存在跨清单重复待办 id、多条 `current: true`、高于 1 的 `schemaVersion` 或文件 id 与 JSON `id` 不一致，不丢弃、不改写，全部保留并在 `warnings` 中标注。
    - 收纳关联从 `shelves/*.json` 只提取 `todoId`/`todoIds` 关联关系、分组 id、名称及是否混有便签关联的计数（`hasNoteLinks`、`noteLinkCount`），并保留指向不存在待办的孤立关联（`orphanedTodoIds`）。
    - 若存在 `todo-purge-pending.json`，它属于内部清除队列，不导出其中的待办 id；仅在摘要中记录聚合计数 `pendingPurgeQueueCount` 并在 `warnings` 中提示存在内部队列（不含任何 id）。原待办清单与收纳分组里的 `todoId`/`todoIds` 关联保持完整。
-   - 若 `todos/` 下存在既有 `*.corrupt-*` 隔离文件，只记录相对文件名到 `quarantinedFiles`，不读取文件内容、不改名。
+   - 若 `todos/` 或 `shelves/` 下存在既有 `*.corrupt-*` 隔离文件，只记录相对文件名到 `quarantinedFiles`，不读取文件内容、不改名。
 4. **避免导出无关正文与密钥。** 导出流程不打开也不写入 `notes/*.json`、`config.json`、`external-ai.json`、`user-apps.json`、`search-usage.json`、`reminder-sent.json`、`todo-float.json`、`tool-enabled.json`、`tool-storage/*`、`tool-windows/*`、`tools/*`、`github/*`、`cache/*`、`logs/*`、`backups/*`、`import.pending`，也不读取环境变量或凭据管理器；收纳中的 `refs`、`webRefs` 与 `noteIds` 原值不写入导出文件。
 5. **同时支持旧备份包只读提取。** 可复用现有 `backup::zipstore::read_stored` 与 `backup::package::inspect_files` 校验规则，直接从已有导出包或自动/手动备份 ZIP 中提取历史待办，无需先导入覆盖当前数据目录。现有备份 ZIP 格式保持不变。
 6. **防覆盖、防污染源库与防部分失败误报。**
    - 输出格式为独立可读的 JSON（`format: "lanwork-legacy-todos"`, `formatVersion: 1`），无需解压即可查阅，也便于程序解析。
    - 两种来源（本地数据目录与备份 ZIP）均阻止导出到 `MayDolist`、`cache_dir`、`bootstrap.json`、数据目录自身、会被 Lanwork 当作数据的子目录（`todos`、`notes`、`shelves`、`tool-storage`、`tool-windows`、`tools`、`backups`、`logs`、`cache`、`github`）以及保留数据文件（`config.json`、`user-apps.json`、`search-usage.json`、`todo-float.json`、`todo-purge-pending.json`、`reminder-sent.json`、`tool-enabled.json`、`external-ai.json`、`import.pending`），并解析符号链接/别名路径防止绕过；同时不拒绝合理的外部目标路径。
    - 目标文件已存在时直接拒绝（`AlreadyExists`），不覆盖既有导出。
-   - 先写入同目录唯一临时文件并刷盘，再以非覆盖方式原子发布（非 Windows 使用 `hard_link` 后删除临时文件；Windows 使用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`）。写入或发布失败时清理临时文件，目标路径不留半成品。
+   - 先写入同目录唯一临时文件（`create_new` 独占创建；若临时文件名撞车则有限重试，绝不删除非本次创建的既有 `.tmp` 文件）并刷盘，再以非覆盖方式原子发布（非 Windows 使用 `hard_link` 后删除临时文件；Windows 使用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW`）。仅清理本次独占创建的临时文件，目标路径不留半成品。
    - 默认严格模式：若任一 `todos/*.json`、`shelves/*.json` 或 `todo-purge-pending.json` 无法读取或解析，清单 `items` / 收纳待办关联字段类型异常，或条目 `completed`（缺省或 `null` 仍按旧版兼容视为未完成）不是布尔值、`deletedAt`（缺省或 `null` 视为未进回收站）不是整数时间戳，返回 `Partial` 错误且不写出目标文件，避免把异常记录改写或把部分失败误报为成功。错误与 `unreadableFiles` 不包含原始文件内容。
    - 既有隔离文件（`*.corrupt-*`）会记入 `quarantinedFiles` 并使导出结果 `summary.complete` 为 `false`，不静默伪装为完整导出。
 

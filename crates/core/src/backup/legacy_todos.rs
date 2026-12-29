@@ -645,10 +645,19 @@ fn read_shelf_dir(dir: &Path, collector: &mut Collector) {
             });
             continue;
         };
-        if name.contains(".corrupt-") || !name.ends_with(".json") {
+        let rel = format!("shelves/{name}");
+        if name.contains(".corrupt-") {
+            collector.quarantined_files.push(rel.clone());
+            collector.warnings.push(LegacyExportWarning {
+                file: rel,
+                code: "quarantined_file_present",
+                message: "存在已隔离的历史收纳文件，未读取其内容".to_owned(),
+            });
             continue;
         }
-        let rel = format!("shelves/{name}");
+        if !name.ends_with(".json") {
+            continue;
+        }
         files.push((
             rel,
             name.strip_suffix(".json").unwrap_or(name).to_owned(),
@@ -1506,16 +1515,25 @@ mod tests {
             b"QUARANTINED_RAW_CONTENT_DO_NOT_READ",
         )
         .unwrap();
+        fs::write(
+            data_dir
+                .join("shelves")
+                .join("test.json.corrupt-1767012000000"),
+            b"QUARANTINED_SHELF_RAW_CONTENT_DO_NOT_READ",
+        )
+        .unwrap();
         let dest = temp.path().join("with-quarantine.json");
         let summary = BackupCommands::open(store)
             .export_legacy_todos(&dest, 300)
             .unwrap();
         assert_eq!(summary.items, 1);
-        assert_eq!(summary.quarantined_files, 1);
+        assert_eq!(summary.quarantined_files, 2);
         assert!(!summary.complete);
         let text = fs::read_to_string(&dest).unwrap();
         assert!(text.contains("todos/old.json.corrupt-123-0"));
+        assert!(text.contains("shelves/test.json.corrupt-1767012000000"));
         assert!(!text.contains("QUARANTINED_RAW_CONTENT_DO_NOT_READ"));
+        assert!(!text.contains("QUARANTINED_SHELF_RAW_CONTENT_DO_NOT_READ"));
     }
 
     #[test]
