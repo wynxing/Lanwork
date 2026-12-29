@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::error::BackupError;
+use super::legacy_todos::{LegacyTodoExportError, LegacyTodoExportSummary};
 use super::package::{PackageOverview, PackagePreview};
 use super::service::{BackupService, LaunchBackup, ListedBackup};
 use crate::capture::CivilDate;
@@ -55,6 +56,31 @@ impl BackupCommands {
     /// 确认后的导入。结束后重载已打开的服务内存，再发布变更。
     pub fn import(&self, package: &Path, now_ms: i64) -> Result<PackageOverview, BackupError> {
         self.service.import(package, now_ms)
+    }
+
+    /// 只读检查本地历史待办、收纳待办关联、待解除记录与隔离文件，不写盘、不改数据。
+    pub fn inspect_legacy_todos(&self) -> Result<LegacyTodoExportSummary, LegacyTodoExportError> {
+        self.service.inspect_legacy_todos()
+    }
+
+    /// 只读导出本地历史待办为独立可读 JSON。不覆盖已有文件，部分读取失败时返回错误。
+    pub fn export_legacy_todos(
+        &self,
+        dest: &Path,
+        now_ms: i64,
+    ) -> Result<LegacyTodoExportSummary, LegacyTodoExportError> {
+        self.service.export_legacy_todos(dest, now_ms)
+    }
+
+    /// 直接从已有备份或导出 ZIP 只读提取历史待办，不导入、不覆盖当前数据。
+    pub fn export_legacy_todos_from_package(
+        &self,
+        package: &Path,
+        dest: &Path,
+        now_ms: i64,
+    ) -> Result<LegacyTodoExportSummary, LegacyTodoExportError> {
+        self.service
+            .export_legacy_todos_from_package(package, dest, now_ms)
     }
 
     /// 把导入恢复注册到 [`crate::storage::Store::boot`]。

@@ -70,6 +70,95 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+static NEW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_TEMP_ATTEMPTS: usize = 64;
+
+/// 写到还不存在的目标路径。若目标已存在则拒绝，不覆盖原文件，也不留下临时文件。
+/// 临时文件名撞车时有限重试，绝不删除非本次独占创建的既有文件。
+pub fn atomic_write_new(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_new_with(dest, bytes, || {
+        let seq = NEW_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!(".lw-{}-{seq}.tmp", std::process::id())
+    })
+}
+
+fn atomic_write_new_with(
+    dest: &Path,
+    bytes: &[u8],
+    mut next_temp_name: impl FnMut() -> String,
+) -> io::Result<()> {
+    let dest = fsutil::io_path(dest)?;
+    match std::fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
+    fsutil::create_dir_all(parent)?;
+    let (tmp, mut file) = create_unique_temp(parent, &mut next_temp_name)?;
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        flush_file_buffers(&file)?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fsutil::remove_file(&tmp);
+        return Err(err);
+    }
+    publish_new(&tmp, &dest)
+}
+
+fn create_unique_temp(
+    parent: &Path,
+    next_temp_name: &mut impl FnMut() -> String,
+) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = parent.join(next_temp_name());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other("unable to allocate unique temporary file"))
+}
+
+#[cfg(windows)]
+fn publish_new(tmp: &Path, dest: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    let res = fsutil::windows_move(tmp, dest, MOVEFILE_WRITE_THROUGH);
+    if let Err(err) = res {
+        let _ = fsutil::remove_file(tmp);
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(tmp: &Path, dest: &Path) -> io::Result<()> {
+    let res = std::fs::hard_link(tmp, dest);
+    let _ = fsutil::remove_file(tmp);
+    res
+}
+
 fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = tmp.parent() {
         fsutil::create_dir_all(parent)?;
@@ -198,5 +287,60 @@ mod tests {
         assert!(is_replace_aborted(&err));
         assert_eq!(std::fs::read(&dest).unwrap(), b"{\"body\":\"kept\"}");
         assert!(!temp.path().join("item.json.tmp").exists());
+    }
+
+    #[test]
+    fn atomic_write_new_creates_file_and_refuses_overwrite() {
+        let temp = TempDir::new();
+        let dest = temp.path().join("nested").join("export.json");
+        atomic_write_new(&dest, b"first").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        let err = atomic_write_new(&dest, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        let leftovers: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn atomic_write_new_retries_on_temp_collision_without_deleting_existing_tmp() {
+        let temp = TempDir::new();
+        let existing_tmp = temp.path().join(".lw-fixed-0.tmp");
+        std::fs::write(&existing_tmp, b"test only").unwrap();
+        let dest = temp.path().join("export.json");
+        let mut idx = 0usize;
+        atomic_write_new_with(&dest, b"exported", || {
+            let name = format!(".lw-fixed-{idx}.tmp");
+            idx += 1;
+            name
+        })
+        .unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"exported");
+        assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"test only");
+        assert!(!temp.path().join(".lw-fixed-1.tmp").exists());
+    }
+
+    #[test]
+    fn atomic_write_new_fails_without_deleting_existing_tmp_when_retries_exhausted() {
+        let temp = TempDir::new();
+        let existing_tmp = temp.path().join(".lw-always-taken.tmp");
+        std::fs::write(&existing_tmp, b"keep intact").unwrap();
+        let dest = temp.path().join("export.json");
+        let mut attempts = 0usize;
+        let err = atomic_write_new_with(&dest, b"exported", || {
+            attempts += 1;
+            ".lw-always-taken.tmp".to_owned()
+        })
+        .unwrap_err();
+        assert_eq!(attempts, MAX_TEMP_ATTEMPTS);
+        assert_ne!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"keep intact");
     }
 }

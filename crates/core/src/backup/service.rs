@@ -361,7 +361,7 @@ fn change_for(name: &str) -> Option<EntityChanged> {
     })
 }
 
-fn read_zip(path: &Path) -> Result<Vec<StoredFile>, BackupError> {
+pub(crate) fn read_zip(path: &Path) -> Result<Vec<StoredFile>, BackupError> {
     let len = storage::fs_file_len(path).map_err(|_| BackupError::io("无法读取", path))?;
     if len > zipstore::PACKAGE_MAX_BYTES {
         return Err(BackupError::Rejected("压缩包过大"));
