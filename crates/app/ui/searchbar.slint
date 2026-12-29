@@ -541,13 +541,6 @@ export component SearchBar inherits Window {
                 vertical-alignment: center;
             }
         }
-
-        TouchArea {
-            enabled: root.capture-submittable;
-            clicked => {
-                root.enter(false, false, false, false);
-            }
-        }
     }
 
     if show-capture && has-status: Text {

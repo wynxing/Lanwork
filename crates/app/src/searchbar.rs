@@ -1876,9 +1876,9 @@ impl Bar {
     }
 
     fn submit_capture(&mut self, text: &str) {
-        let note_id = match self.pending_note.begin_submit(text) {
+        let (note_id, retrying) = match self.pending_note.begin_submit(text) {
             CaptureSubmitPlan::Ignore => return,
-            CaptureSubmitPlan::RetryFloat { note_id } => note_id,
+            CaptureSubmitPlan::RetryFloat { note_id } => (note_id, true),
             CaptureSubmitPlan::CreateAndFloat { title } => {
                 let input = lanwork_core::notes::NoteInput {
                     title,
@@ -1887,7 +1887,7 @@ impl Bar {
                     pinned: false,
                 };
                 match self.dispatch.note_commands().create(&input) {
-                    Ok(note) => note.id,
+                    Ok(note) => (note.id, false),
                     Err(err) => {
                         let outcome = self.pending_note.finish_create_failed(err.to_string());
                         self.store.log_warn(&format!("快速收集便签保存失败：{err}"));
@@ -1899,7 +1899,12 @@ impl Bar {
                 }
             }
         };
-        match crate::note_float::open_saved(&note_id) {
+        let opened = if retrying {
+            crate::note_float::open(&note_id)
+        } else {
+            crate::note_float::open_saved(&note_id)
+        };
+        match opened {
             Ok(()) => {
                 let _ = self.pending_note.finish_success();
                 self.error = None;

@@ -448,7 +448,7 @@ impl ShelvesPage {
     }
 
     fn select_ref(&mut self, ui: &Panel, index: i32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         if let Ok(index) = usize::try_from(index) {
             self.items = click_item(&self.items, &item_ids(&lines), index, ItemMods::Plain);
             self.confirm_items = false;
@@ -725,7 +725,7 @@ impl ShelvesPage {
     }
 
     fn ref_press(&mut self, index: i32, x: f32, y: f32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         self.view.press_at(&lines, index, x, y, true);
     }
 
@@ -755,7 +755,7 @@ impl ShelvesPage {
     }
 
     fn arm_drag(&mut self, ui: &Panel, index: usize, origin: (f32, f32)) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let payload = drag_items(&self.items, &ids, index);
         let pressed_selected = ids
@@ -933,7 +933,7 @@ impl ShelvesPage {
         if ui.global::<ShelvesPageData>().get_ref_dragging() {
             return;
         }
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let Ok(index) = usize::try_from(index) else {
             return;
@@ -958,7 +958,7 @@ impl ShelvesPage {
     }
 
     fn ref_menu(&mut self, ui: &Panel, index: i32, x: f32, y: f32) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         let ids = item_ids(&lines);
         let Ok(index) = usize::try_from(index) else {
             return;
@@ -1110,7 +1110,7 @@ impl ShelvesPage {
     }
 
     fn select_all_refs(&mut self, ui: &Panel) {
-        let lines = Self::lines_of(self.selected_shelf());
+        let lines = self.lines_of(self.selected_shelf());
         self.items = select_all_items(&self.items, &item_ids(&lines));
         self.confirm_items = false;
         self.close_menu(ui);

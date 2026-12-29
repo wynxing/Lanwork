@@ -131,9 +131,13 @@ fn note_capture_preview_and_blank_guard_work_in_search_bar() {
     assert_eq!(ui.get_capture_title().as_str(), "会议纪要");
     assert!(ui.get_capture_submittable());
     click(&ui, 120.0, 56.0 + 1.0 + 6.0 + 24.0);
-    assert_eq!(entered.get(), 1, "可提交预览行点击触发提交");
+    assert_eq!(
+        entered.get(),
+        0,
+        "预览行点击不模拟 Enter，只在普通 Enter 创建"
+    );
 
-    // 只有前缀或空白：显示无标题且不可提交，点击不触发提交。
+    // 只有前缀或空白：显示无标题且不可提交，点击同样不触发提交。
     let blank = note_capture_preview("/note   ").expect("blank capture preview");
     assert_eq!(blank.title, "无标题");
     assert!(!blank.submittable);
@@ -142,7 +146,7 @@ fn note_capture_preview_and_blank_guard_work_in_search_bar() {
     ui.set_capture_submittable(blank.submittable);
     slint::platform::update_timers_and_animations();
     click(&ui, 120.0, 56.0 + 1.0 + 6.0 + 24.0);
-    assert_eq!(entered.get(), 1, "空白收集不可提交");
+    assert_eq!(entered.get(), 0, "空白收集不可提交");
 
     // `/notes` 回到普通搜索。
     assert!(note_capture_preview("/notes").is_none());
@@ -183,6 +187,68 @@ fn note_result_menu_disables_empty_body_copy_and_dispatches_enabled_items() {
     click(&ui, x, 80.0 + 4.0 + 36.0 * 2.0 + 18.0);
     assert_eq!(*fired.borrow(), vec![2]);
     assert!(ui.get_menu_open(), "加入收纳切换到分组列表时保持菜单打开");
+}
+
+#[test]
+fn shelf_note_ref_open_folder_button_is_disabled_and_ignores_clicks() {
+    ensure_platform();
+    let panel = Panel::new().expect("panel");
+    let win = take_window();
+    panel.set_dark(false);
+    panel.set_tab(2);
+    let data = panel.global::<ShelvesPageData>();
+    data.set_groups(ModelRc::new(VecModel::from(vec![ShelfGroupRow {
+        name: "资料".into(),
+        count: 1,
+        todo: SharedString::default(),
+        checked: false,
+    }])));
+    data.set_selected_group(0);
+    data.set_group_name("资料".into());
+    data.set_refs(ModelRc::new(VecModel::from(vec![ShelfRefRow {
+        name: "会议纪要".into(),
+        icon: slint::Image::default(),
+        has_icon: false,
+        missing: false,
+        web: false,
+        folder: false,
+        note: true,
+        badge: "便签".into(),
+        selected: true,
+    }])));
+    data.set_selected_ref(0);
+    data.set_selected_path("便签 · 会议纪要".into());
+    data.set_ref_count(1);
+    data.set_can_open_folder(false);
+    let folder_clicked = Rc::new(Cell::new(0usize));
+    {
+        let folder_clicked = Rc::clone(&folder_clicked);
+        data.on_open_ref_folder(move || folder_clicked.set(folder_clicked.get() + 1));
+    }
+    win.set_size(slint::PhysicalSize::new(760, 560));
+    panel.window().set_size(slint::PhysicalSize::new(760, 560));
+    panel.show().expect("show panel");
+    slint::platform::update_timers_and_animations();
+
+    // 「打开所在目录」位于「打开」与「移除引用」之间（底部栏 y≈530）。
+    let pos = slint::LogicalPosition::new(620.0, 535.0);
+    panel
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
+    panel.window().dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button: PointerEventButton::Left,
+    });
+    panel.window().dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button: PointerEventButton::Left,
+    });
+    assert!(!data.get_can_open_folder());
+    assert_eq!(
+        folder_clicked.get(),
+        0,
+        "便签引用禁用态「打开所在目录」不可触发"
+    );
 }
 
 /// 生成 #212 的实际 Slint 软件渲染截图（PPM）。默认忽略，避免测试写盘。

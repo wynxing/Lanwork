@@ -382,8 +382,8 @@ export component RefsList inherits Rectangle {
                 background: c.accent;
             }
 
-            // 六点表示这一格可以拖。选中时用柿色。
-            Rectangle {
+            // 六点表示这一格可以拖。便签引用不可拖出或拖移，不画手柄。
+            if !item.note: Rectangle {
                 x: 12px;
                 y: 12px;
                 width: 9px;
