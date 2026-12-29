@@ -27,9 +27,17 @@ cargo run -p lanwork-fixture -- --out <目录>
     └── targets/
 ```
 
-引用放在夹具目录里，不放进系统 Temp，这样测量期间路径一直有效。快捷方式按 MS-SHLLINK 写成 `.lnk`，目标是同目录下生成的空文件，参数是 `fixture`，工作目录是 `targets`。盘符路径会带上 IDList，`IShellLinkW::GetPath` 才能读回目标。#18 规定指向不存在目标的快捷方式不进索引，所以这些目标文件要留着。应用索引读取环境变量 `LANWORK_EXTRA_SHORTCUT_DIR`。测量时把它指到上面的 `shortcuts` 目录。界面不暴露这个变量。
+引用放在夹具目录里，不放进系统 Temp，这样测量期间路径一直有效。快捷方式按 MS-SHLLINK 写成 `.lnk`，目标是同目录下生成的空文件，参数是 `fixture`，工作目录是 `targets`。盘符路径会带上 IDList，`IShellLinkW::GetPath` 才能读回目标。#18 规定指向不存在目标的快捷方式不进索引，所以这些目标文件要留着。应用索引通过 `LANWORK_EXTRA_SHORTCUT_DIR` 读取上面的 `shortcuts` 目录（已在 `AppIndex::open_from_process`、`WindowsSources::read_start_menu` 和 `removal_io::machine_roots` 中接线，界面不暴露）。非 Windows 平台不枚举应用来源。
 
-`data` 里的 JSON 带 `schemaVersion` 1。字段按 #11、#12、#13、#14 已经列出的模型来写。architecture.md 要求每个 JSON 对象带 `schemaVersion`，示例模型是 `ExampleDocument`，不是待办、便签或收纳。那些 issue 落地时如果改了字段，夹具要跟着改。不生成 `config.json`。待办都未完成，便签都不在回收站，这样后续索引能看见协议里的全部条数。时间戳固定为 `2026-01-01T00:00:00Z`，同一组参数会写出同一批字节。
+`tools/fixture/tests/app_index_windows.rs` 在 Windows 下用短盘符临时目录现场生成全规模夹具，复用 `Store` 读回校验，并通过子进程隔离 `LOCALAPPDATA`、`USERPROFILE`、`LANWORK_DATA_DIR` 和 `LANWORK_EXTRA_SHORTCUT_DIR`，等真实 `AppIndex` 首次全量重建完毕后核对全部 5,000 个快捷方式的来源路径、目标、参数、工作目录、互异启动键、应用墙数量与零错误（不启动目标）。Windows CI 跑通该用例只证明夹具与枚举链路正确，**不构成 Windows 11 实机性能验收**。
+
+生成与采样注意事项：
+
+- **不可搬移或混用 Linux 样本：** `shelves/*.json` 中的绝对路径和 `.lnk` 里的目标路径绑定生成时的机器与目录；在 Windows 上测量前必须在目标机器的短盘符目录现场重新生成，不能把 Linux 样本拷过去或跨系统混用。
+- **隔离缓存与数据目录：** 必须同时隔离 `LOCALAPPDATA`（缓存 `apps.json` 与引导文件）、`USERPROFILE`、`LANWORK_DATA_DIR` 和 `LANWORK_EXTRA_SHORTCUT_DIR`，避免污染正式数据目录或与并发运行的任务互相影响。
+- **等首次索引完毕再采样：** 首次全量枚举和冷启动单独记录，不并入热召回或结果延迟的 P95。
+
+`data` 里的 JSON 带 `schemaVersion` 1，字段与当前 `lanwork-core` 的待办、便签和收纳模型保持一致：时间戳固定为 UTC Unix 毫秒 `1767225600000`（`2026-01-01T00:00:00Z`），排序字段为 `order`（不是 `sort`），待办来源清单字段为 `originListId`（不是 `originalListId`），收纳关联字段为 `todoIds`（为空时省略，不再写旧版 `todoId`）。不生成 `config.json`。待办都未完成，便签都不在回收站，同一组参数会写出同一批字节，便于后续索引看见协议里的全部条数。
 
 ## 采样
 

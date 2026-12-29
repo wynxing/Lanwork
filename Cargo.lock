@@ -2728,6 +2728,7 @@ name = "lanwork-fixture"
 version = "0.5.8"
 dependencies = [
  "clap",
+ "lanwork-core",
  "serde",
  "serde_json",
  "windows",
