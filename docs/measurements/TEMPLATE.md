@@ -24,9 +24,11 @@
 
 测量用数据目录通过环境变量 `LANWORK_DATA_DIR` 覆盖（见 architecture.md「数据」），指向 `lanwork-fixture --out <目录>` 打印的 `data_dir`。相对路径按当前工作目录补成绝对路径。这个目录必须和正式数据目录隔开，不能是 `%USERPROFILE%\Documents\Lanwork`，也不读取 `%USERPROFILE%\Documents\MayDolist`。
 
-夹具不读 `LANWORK_DATA_DIR`，输出位置只由 `--out` 决定。空 Slint 窗口的 5 分钟采样也不设置这个变量。`data` 里的待办、便签和收纳 JSON 带 `schemaVersion` 1，字段仍按 #11、#12、#13、#14 已经列出的模型来写。architecture.md 里的示例模型是 `ExampleDocument`，不是这批测量数据的模型。
+夹具不读 `LANWORK_DATA_DIR`，输出位置只由 `--out` 决定。空 Slint 窗口的 5 分钟采样也不设置这个变量。`data` 里的待办、便签和收纳 JSON 带 `schemaVersion` 1，字段与当前 `lanwork-core` 模型保持一致：时间戳为 UTC Unix 毫秒（固定为 `1767225600000`，即 `2026-01-01T00:00:00Z`），排序字段为 `order`，待办回收站来源清单字段为 `originListId`，收纳关联字段为 `todoIds`（空列表省略，不写旧版 `todoId`）。architecture.md 里的示例模型是 `ExampleDocument`，不是这批测量数据的模型。
 
-应用索引要读的 5,000 个快捷方式在夹具打印的 `shortcuts_dir`。追加这个目录的环境变量名由 #18 决定，本模板不另起一个名字。
+应用索引通过环境变量 `LANWORK_EXTRA_SHORTCUT_DIR` 追加夹具打印的 `shortcuts_dir`（已在 `AppIndex::open_from_process`、`WindowsSources::read_start_menu` 和 `removal_io::machine_roots` 中接线，界面不暴露）。非 Windows 平台不枚举应用来源；真实 Windows 加载 5,000 个快捷方式在实测前保持「未测」。
+
+兼容旧版夹具的回归校验见 `tools/fixture/tests/core_compat.rs`（`protocol_scale_fixture_loads_with_zero_quarantine` 标为 `#[ignore]`，需显式运行）。不要把夹具生成的大量数据提交进仓库。
 
 ## 技术验证
 
