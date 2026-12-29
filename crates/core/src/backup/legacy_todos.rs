@@ -76,7 +76,8 @@ pub struct LegacyTodoExportSummary {
     pub shelf_links: usize,
     pub mixed_shelves: usize,
     pub orphaned_shelf_todo_links: usize,
-    pub pending_purge_todo_ids: usize,
+    /// `todo-purge-pending.json` 中的内部待解除关联队列计数；不导出队列中的待办 id。
+    pub pending_purge_queue_count: usize,
     pub quarantined_files: usize,
     pub unreadable_files: usize,
     pub warnings: usize,
@@ -90,6 +91,7 @@ pub enum LegacyTodoExportError {
     Storage(storage::Error),
     Backup(BackupError),
     AlreadyExists { path: PathBuf },
+    ForbiddenDestination { path: PathBuf, reason: &'static str },
     Partial { unreadable: Vec<UnreadableFile> },
     Encode,
     Io { path: PathBuf, action: &'static str },
@@ -102,6 +104,9 @@ impl std::fmt::Display for LegacyTodoExportError {
             Self::Backup(err) => write!(f, "{err}"),
             Self::AlreadyExists { path } => {
                 write!(f, "目标文件已存在，已拒绝覆盖：{}", path.display())
+            }
+            Self::ForbiddenDestination { path, reason } => {
+                write!(f, "{reason}：{}", path.display())
             }
             Self::Partial { unreadable } => {
                 let first = unreadable
@@ -184,10 +189,182 @@ impl BackupService {
     }
 }
 
+const RESERVED_DATA_DIRS: &[&str] = &[
+    "todos",
+    "notes",
+    "shelves",
+    "tool-storage",
+    "tool-windows",
+    "tools",
+    "backups",
+    "logs",
+    "cache",
+    "github",
+];
+
+const RESERVED_DATA_FILES: &[&str] = &[
+    "config.json",
+    "user-apps.json",
+    "search-usage.json",
+    "todo-float.json",
+    PURGE_PENDING_FILE,
+    "reminder-sent.json",
+    "tool-enabled.json",
+    "external-ai.json",
+    "import.pending",
+];
+
 fn reject_forbidden_dest(dest: &Path, store: &Store) -> Result<(), LegacyTodoExportError> {
-    let abs = storage::absolute_lexical(dest)?;
-    storage::reject_maydolist(&abs, store.user_profile())?;
+    let dest_lex = storage::absolute_lexical(dest)?;
+    let dest_real = resolve_for_safety(&dest_lex)?;
+    let candidates = [&dest_lex, &dest_real];
+
+    let maydolist = storage::maydolist_dir(store.user_profile());
+    for candidate in candidates {
+        storage::reject_maydolist(candidate, store.user_profile())?;
+    }
+    if let Ok(maydolist_real) = resolve_for_safety(&maydolist) {
+        for candidate in candidates {
+            if storage::is_same_or_under(candidate, &maydolist_real) {
+                return Err(LegacyTodoExportError::Storage(storage::Error::MayDolist {
+                    path: dest.to_path_buf(),
+                }));
+            }
+        }
+    }
+
+    let mut data_bases = vec![storage::absolute_lexical(&store.data_dir())?];
+    if let Ok(real) = resolve_for_safety(&data_bases[0])
+        && real != data_bases[0]
+    {
+        data_bases.push(real);
+    }
+
+    for base in &data_bases {
+        for candidate in candidates {
+            if is_exact_path(candidate, base) {
+                return Err(LegacyTodoExportError::ForbiddenDestination {
+                    path: dest.to_path_buf(),
+                    reason: "导出目标不能是 Lanwork 数据目录",
+                });
+            }
+            for dir in RESERVED_DATA_DIRS {
+                let forbidden = base.join(dir);
+                if storage::is_same_or_under(candidate, &forbidden) {
+                    return Err(LegacyTodoExportError::ForbiddenDestination {
+                        path: dest.to_path_buf(),
+                        reason: "导出目标不能位于 Lanwork 数据子目录内",
+                    });
+                }
+            }
+            for file in RESERVED_DATA_FILES {
+                let forbidden = base.join(file);
+                if is_exact_path(candidate, &forbidden) {
+                    return Err(LegacyTodoExportError::ForbiddenDestination {
+                        path: dest.to_path_buf(),
+                        reason: "导出目标不能是 Lanwork 保留数据文件",
+                    });
+                }
+            }
+        }
+    }
+
+    let cache_dir = storage::absolute_lexical(store.cache_dir())?;
+    let mut cache_bases = vec![cache_dir.clone()];
+    if let Ok(real) = resolve_for_safety(&cache_dir)
+        && real != cache_dir
+    {
+        cache_bases.push(real);
+    }
+    for base in &cache_bases {
+        for candidate in candidates {
+            if storage::is_same_or_under(candidate, base) {
+                return Err(LegacyTodoExportError::ForbiddenDestination {
+                    path: dest.to_path_buf(),
+                    reason: "导出目标不能位于 Lanwork 缓存目录内",
+                });
+            }
+        }
+    }
+
+    let bootstrap = storage::absolute_lexical(
+        &store
+            .local_app_data()
+            .join("Lanwork")
+            .join(storage::BOOTSTRAP_FILE),
+    )?;
+    let mut bootstrap_paths = vec![bootstrap.clone()];
+    if let Ok(real) = resolve_for_safety(&bootstrap)
+        && real != bootstrap
+    {
+        bootstrap_paths.push(real);
+    }
+    for forbidden in &bootstrap_paths {
+        for candidate in candidates {
+            if is_exact_path(candidate, forbidden) {
+                return Err(LegacyTodoExportError::ForbiddenDestination {
+                    path: dest.to_path_buf(),
+                    reason: "导出目标不能是 Lanwork 引导文件",
+                });
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn is_exact_path(left: &Path, right: &Path) -> bool {
+    storage::is_same_or_under(left, right) && storage::is_same_or_under(right, left)
+}
+
+fn resolve_for_safety(path: &Path) -> Result<PathBuf, LegacyTodoExportError> {
+    let mut current = storage::absolute_lexical(path)?;
+    let mut hops = 0usize;
+    while let Ok(meta) = std::fs::symlink_metadata(&current) {
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        if hops >= 16 {
+            return Err(LegacyTodoExportError::ForbiddenDestination {
+                path: path.to_path_buf(),
+                reason: "导出目标符号链接层级过多",
+            });
+        }
+        hops += 1;
+        let target = std::fs::read_link(&current).map_err(|_| LegacyTodoExportError::Io {
+            path: path.to_path_buf(),
+            action: "无法解析目标路径",
+        })?;
+        current = if target.is_absolute() {
+            storage::normalize_lexical(&target)
+        } else {
+            let parent = current.parent().unwrap_or_else(|| Path::new("/"));
+            storage::normalize_lexical(&parent.join(target))
+        };
+    }
+
+    let mut tail = Vec::new();
+    let mut probe = current.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(probe) {
+            let mut out = storage::fs_logical_path(&real);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(storage::normalize_lexical(&out));
+        }
+        let Some(name) = probe.file_name() else {
+            return Ok(current);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            return Ok(current);
+        };
+        if parent == probe {
+            return Ok(current);
+        }
+        probe = parent;
+    }
 }
 
 fn write_report(
@@ -229,8 +406,6 @@ struct LegacyTodoExportDocument {
     summary: LegacyTodoExportSummary,
     lists: Vec<ExportedList>,
     shelf_links: Vec<ExportedShelfLink>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pending_purge_todo_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     quarantined_files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -338,7 +513,7 @@ struct Collector {
     lists: Vec<ExportedList>,
     shelf_links: Vec<ExportedShelfLink>,
     shelves_scanned: usize,
-    pending_purge_todo_ids: Vec<String>,
+    pending_purge_queue_count: usize,
     quarantined_files: Vec<String>,
     unreadable_files: Vec<UnreadableFile>,
     warnings: Vec<LegacyExportWarning>,
@@ -538,7 +713,17 @@ fn read_purge_pending(path: &Path, collector: &mut Collector) {
                     ids.insert(id.to_owned());
                 }
             }
-            collector.pending_purge_todo_ids = ids.into_iter().collect();
+            let count = ids.len();
+            collector.pending_purge_queue_count = count;
+            if count > 0 {
+                collector.warnings.push(LegacyExportWarning {
+                    file: PURGE_PENDING_FILE.to_owned(),
+                    code: "pending_purge_queue_present",
+                    message: format!(
+                        "本地存在 {count} 条内部待解除关联记录，按隐私边界未导出队列内容"
+                    ),
+                });
+            }
         }
         Some(_) => {
             collector.unreadable_files.push(UnreadableFile {
@@ -595,7 +780,15 @@ impl Collector {
                 Value::Array(entries) => {
                     for (idx, entry) in entries.into_iter().enumerate() {
                         match entry {
-                            Value::Object(item_obj) => items.push(export_item(item_obj)),
+                            Value::Object(item_obj) => match export_item(item_obj) {
+                                Ok(item) => items.push(item),
+                                Err(reason) => {
+                                    self.unreadable_files.push(UnreadableFile {
+                                        file: rel.to_owned(),
+                                        reason: format!("items[{idx}] 的{reason}"),
+                                    });
+                                }
+                            },
                             _ => {
                                 self.unreadable_files.push(UnreadableFile {
                                     file: rel.to_owned(),
@@ -823,7 +1016,7 @@ impl Collector {
             shelf_links: self.shelf_links.len(),
             mixed_shelves,
             orphaned_shelf_todo_links: orphaned_total,
-            pending_purge_todo_ids: self.pending_purge_todo_ids.len(),
+            pending_purge_queue_count: self.pending_purge_queue_count,
             quarantined_files: self.quarantined_files.len(),
             unreadable_files: self.unreadable_files.len(),
             warnings: self.warnings.len(),
@@ -839,7 +1032,6 @@ impl Collector {
             summary,
             lists: self.lists,
             shelf_links: self.shelf_links,
-            pending_purge_todo_ids: self.pending_purge_todo_ids,
             quarantined_files: self.quarantined_files,
             unreadable_files: self.unreadable_files,
             warnings: self.warnings,
@@ -847,14 +1039,19 @@ impl Collector {
     }
 }
 
-fn export_item(mut obj: Map<String, Value>) -> ExportedItem {
+fn export_item(mut obj: Map<String, Value>) -> Result<ExportedItem, &'static str> {
     let completed_val = obj.remove("completed");
+    let completed = match completed_val {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => flag,
+        Some(_) => return Err("completed 字段不是布尔值"),
+    };
     let deleted_at = obj.remove("deletedAt");
-    let completed = completed_val
-        .as_ref()
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let in_trash = deleted_at.as_ref().is_some_and(|v| !v.is_null());
+    let in_trash = match deleted_at {
+        None | Some(Value::Null) => false,
+        Some(Value::Number(ref num)) if num.as_i64().is_some() => true,
+        Some(_) => return Err("deletedAt 字段不是整数时间戳"),
+    };
     let status = if in_trash {
         "trash"
     } else if completed {
@@ -884,7 +1081,7 @@ fn export_item(mut obj: Map<String, Value>) -> ExportedItem {
         .filter(|(k, _)| !KNOWN_ITEM_KEYS.contains(&k.as_str()))
         .collect();
 
-    ExportedItem {
+    Ok(ExportedItem {
         id,
         title,
         status,
@@ -906,7 +1103,7 @@ fn export_item(mut obj: Map<String, Value>) -> ExportedItem {
         revision,
         linked_shelves: Vec::new(),
         extra_fields,
-    }
+    })
 }
 
 fn is_schema_one(value: &Value) -> bool {
@@ -1159,7 +1356,7 @@ mod tests {
         assert_eq!(summary.shelf_links, 1);
         assert_eq!(summary.mixed_shelves, 1);
         assert_eq!(summary.orphaned_shelf_todo_links, 1);
-        assert_eq!(summary.pending_purge_todo_ids, 1);
+        assert_eq!(summary.pending_purge_queue_count, 1);
         assert!(summary.complete);
 
         let after = snapshot_dir(&data_dir);
@@ -1175,6 +1372,8 @@ mod tests {
             "TOOL_MANIFEST_DO_NOT_LEAK",
             "SHELF_REF_PATH_DO_NOT_LEAK",
             "SHELF_WEB_DO_NOT_LEAK",
+            "t-purged-1",
+            "pendingPurgeTodoIds",
             "other-note-id",
             "reminder-sent",
             "todo-float",
@@ -1219,7 +1418,8 @@ mod tests {
         assert_eq!(doc["shelfLinks"][0]["orphanedTodoIds"], json!(["t-orphan"]));
         assert_eq!(doc["shelfLinks"][0]["hasNoteLinks"], true);
         assert_eq!(doc["shelfLinks"][0]["noteLinkCount"], 2);
-        assert_eq!(doc["pendingPurgeTodoIds"], json!(["t-purged-1"]));
+        assert!(doc.get("pendingPurgeTodoIds").is_none());
+        assert_eq!(doc["summary"]["pendingPurgeQueueCount"], 1);
 
         let codes: Vec<&str> = doc["warnings"]
             .as_array()
@@ -1232,6 +1432,7 @@ mod tests {
         assert!(codes.contains(&"duplicate_todo_id"));
         assert!(codes.contains(&"multiple_current_todos"));
         assert!(codes.contains(&"orphaned_shelf_todo_link"));
+        assert!(codes.contains(&"pending_purge_queue_present"));
     }
 
     #[test]
@@ -1447,5 +1648,154 @@ mod tests {
         let loaded_shelf = shelves.get("s1").unwrap();
         assert_eq!(loaded_shelf.todo_ids, vec!["t-legacy".to_owned()]);
         assert_eq!(loaded_shelf.note_ids, vec!["n1".to_owned()]);
+    }
+
+    #[test]
+    fn non_bool_completed_and_bad_deleted_at_return_partial_for_data_dir_and_zip() {
+        let temp = TempDir::new();
+        let store = open_store(&temp);
+        let data_dir = store.data_dir();
+        let bad_list = r#"{"schemaVersion":1,"id":"bad","name":"异常清单","items":[{"id":"x1","title":"字符串完成状态","completed":"true"}]}"#;
+        fs::write(data_dir.join("todos").join("bad.json"), bad_list).unwrap();
+        let bad_trash = r#"{"schemaVersion":1,"id":"bad2","name":"异常回收站","items":[{"id":"x2","title":"字符串删除时间","deletedAt":"2026-01-01T00:00:00Z"}]}"#;
+        fs::write(data_dir.join("todos").join("bad2.json"), bad_trash).unwrap();
+        // 缺省 completed 与 null deletedAt 的旧版兼容记录仍应正常导出
+        let legacy_min = r#"{"id":"min","name":"极简旧清单","items":[{"id":"m1","title":"缺省字段"},{"id":"m2","title":"显式空值","completed":null,"deletedAt":null}]}"#;
+        fs::write(data_dir.join("todos").join("min.json"), legacy_min).unwrap();
+
+        let commands = BackupCommands::open(store.clone());
+        let dest = temp.path().join("bad-out.json");
+        let err = commands.export_legacy_todos(&dest, 500).unwrap_err();
+        match err {
+            LegacyTodoExportError::Partial { unreadable } => {
+                assert_eq!(unreadable.len(), 2);
+                assert!(
+                    unreadable
+                        .iter()
+                        .any(|u| u.file == "todos/bad.json" && u.reason.contains("completed"))
+                );
+                assert!(
+                    unreadable
+                        .iter()
+                        .any(|u| u.file == "todos/bad2.json" && u.reason.contains("deletedAt"))
+                );
+            }
+            other => panic!("expected Partial, got: {other:?}"),
+        }
+        assert!(!dest.exists());
+
+        // ZIP 来源走同一个 export_item，也必须拒绝且不写出
+        let bad_zip = temp.path().join("bad.zip");
+        let manifest = br#"{"packageSchemaVersion":1,"exportedAt":1,"appVersion":"0.5.9","counts":{"todos":1,"notes":0,"shelves":0,"config":0,"userApps":0}}"#;
+        write_zip(
+            &bad_zip,
+            vec![
+                StoredFile {
+                    name: "manifest.json".to_owned(),
+                    bytes: manifest.to_vec(),
+                },
+                StoredFile {
+                    name: "todos/bad.json".to_owned(),
+                    bytes: bad_list.as_bytes().to_vec(),
+                },
+            ],
+        );
+        let zip_dest = temp.path().join("bad-zip-out.json");
+        let err = commands
+            .export_legacy_todos_from_package(&bad_zip, &zip_dest, 501)
+            .unwrap_err();
+        assert!(matches!(err, LegacyTodoExportError::Partial { .. }));
+        assert!(!zip_dest.exists());
+
+        // 移除异常清单后，缺省字段旧清单正常导出为 active 且 complete=true
+        fs::remove_file(data_dir.join("todos").join("bad.json")).unwrap();
+        fs::remove_file(data_dir.join("todos").join("bad2.json")).unwrap();
+        let ok_dest = temp.path().join("min-ok.json");
+        let summary = commands.export_legacy_todos(&ok_dest, 502).unwrap();
+        assert_eq!(summary.items, 2);
+        assert_eq!(summary.active_items, 2);
+        assert!(summary.complete);
+    }
+
+    #[test]
+    fn rejects_managed_data_dirs_reserved_files_and_aliases_for_both_sources() {
+        let temp = TempDir::new();
+        let store = open_store(&temp);
+        let data_dir = store.data_dir();
+        let commands = BackupCommands::open(store.clone());
+
+        let zip = temp.path().join("empty.zip");
+        commands.export(&zip, 1).unwrap();
+
+        let mut forbidden_targets = vec![
+            data_dir.join("todos").join("report.json"),
+            data_dir.join("todos").join("nested").join("report.json"),
+            data_dir.join("notes").join("report.json"),
+            data_dir.join("shelves").join("report.json"),
+            data_dir.join("backups").join("report.json"),
+            data_dir.join("logs").join("report.json"),
+            data_dir.join("cache").join("report.json"),
+            data_dir.join("tools").join("report.json"),
+            data_dir.join("tool-storage").join("report.json"),
+            data_dir.join("tool-windows").join("report.json"),
+            data_dir.join("github").join("report.json"),
+            data_dir.join("config.json"),
+            data_dir.join("todo-purge-pending.json"),
+            data_dir.join("reminder-sent.json"),
+            data_dir.join("external-ai.json"),
+            data_dir.join("import.pending"),
+            data_dir
+                .join("todos")
+                .join("..")
+                .join("notes")
+                .join("x.json"),
+            store.cache_dir().join("report.json"),
+            store
+                .local_app_data()
+                .join("Lanwork")
+                .join(storage::BOOTSTRAP_FILE),
+        ];
+
+        #[cfg(unix)]
+        {
+            let todos_alias = temp.path().join("todos-alias");
+            std::os::unix::fs::symlink(data_dir.join("todos"), &todos_alias).unwrap();
+            forbidden_targets.push(todos_alias.join("via-alias.json"));
+
+            let config_alias = temp.path().join("config-alias.json");
+            std::os::unix::fs::symlink(data_dir.join("config.json"), &config_alias).unwrap();
+            forbidden_targets.push(config_alias);
+
+            let data_alias = temp.path().join("data-alias");
+            std::os::unix::fs::symlink(&data_dir, &data_alias).unwrap();
+            forbidden_targets.push(data_alias.join("todos").join("nested-alias.json"));
+        }
+
+        for target in &forbidden_targets {
+            let err = commands.export_legacy_todos(target, 10).unwrap_err();
+            assert!(
+                matches!(err, LegacyTodoExportError::ForbiddenDestination { .. }),
+                "local export should reject {target:?}, got {err:?}"
+            );
+            let err = commands
+                .export_legacy_todos_from_package(&zip, target, 10)
+                .unwrap_err();
+            assert!(
+                matches!(err, LegacyTodoExportError::ForbiddenDestination { .. }),
+                "zip export should reject {target:?}, got {err:?}"
+            );
+            assert!(!target.exists(), "must not create {target:?}");
+        }
+
+        // 合理的外部目标（以及不冲突的 data_dir/todos-export.json）仍可正常导出
+        let external_ok = temp.path().join("exports").join("legacy-todos.json");
+        let summary = commands.export_legacy_todos(&external_ok, 11).unwrap();
+        assert!(summary.complete);
+        assert!(external_ok.exists());
+
+        let prefix_sibling = data_dir.join("todos-export.json");
+        let summary = commands.export_legacy_todos(&prefix_sibling, 12).unwrap();
+        assert!(summary.complete);
+        assert!(prefix_sibling.exists());
     }
 }
