@@ -1745,7 +1745,7 @@ mod tests {
         let zip = temp.path().join("empty.zip");
         commands.export(&zip, 1).unwrap();
 
-        let mut forbidden_targets = vec![
+        let forbidden_targets = vec![
             data_dir.join("todos").join("report.json"),
             data_dir.join("todos").join("nested").join("report.json"),
             data_dir.join("notes").join("report.json"),
@@ -1775,19 +1775,21 @@ mod tests {
         ];
 
         #[cfg(unix)]
-        {
+        let forbidden_targets = {
+            let mut targets = forbidden_targets;
             let todos_alias = temp.path().join("todos-alias");
             std::os::unix::fs::symlink(data_dir.join("todos"), &todos_alias).unwrap();
-            forbidden_targets.push(todos_alias.join("via-alias.json"));
+            targets.push(todos_alias.join("via-alias.json"));
 
             let config_alias = temp.path().join("config-alias.json");
             std::os::unix::fs::symlink(data_dir.join("config.json"), &config_alias).unwrap();
-            forbidden_targets.push(config_alias);
+            targets.push(config_alias);
 
             let data_alias = temp.path().join("data-alias");
             std::os::unix::fs::symlink(&data_dir, &data_alias).unwrap();
-            forbidden_targets.push(data_alias.join("todos").join("nested-alias.json"));
-        }
+            targets.push(data_alias.join("todos").join("nested-alias.json"));
+            targets
+        };
 
         for target in &forbidden_targets {
             let err = commands.export_legacy_todos(target, 10).unwrap_err();
