@@ -6,7 +6,8 @@ use super::error::BackupError;
 use super::legacy_todos::{LegacyTodoExportError, LegacyTodoExportSummary};
 use super::package::{PackageOverview, PackagePreview};
 use super::service::{
-    BackupService, LaunchBackup, LegacySafeImportOutcome, LegacySafeImportPreview, ListedBackup,
+    BackupService, LaunchBackup, LegacySafeImportConfirmation, LegacySafeImportOutcome,
+    LegacySafeImportPreview, ListedBackup,
 };
 use crate::capture::CivilDate;
 use crate::storage::{BootHooks, Store};
@@ -66,6 +67,30 @@ impl BackupCommands {
         package: &Path,
     ) -> Result<LegacySafeImportPreview, BackupError> {
         self.service.inspect_preserving_legacy_todos(package)
+    }
+
+    /// 退役后导入/恢复路径的只读预览，并返回绑定本次压缩包原始字节 SHA-256、
+    /// 数据目录与本地历史快照的受保护确认凭据（不写盘、不创建备份）。
+    pub fn prepare_import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+    ) -> Result<LegacySafeImportConfirmation, BackupError> {
+        self.service.prepare_import_preserving_legacy_todos(package)
+    }
+
+    /// 确认执行与只读预览绑定的受保护导入/恢复路径。
+    ///
+    /// 单次读取 `package` 并核对字节 SHA-256 与预览一致（校验后不再重读 ZIP）；
+    /// 在写锁内核验数据目录与本地历史处理决策未变化且未损坏，否则在创建回滚包、
+    /// `import.pending` 或改盘前直接拒绝并要求重新预览。
+    pub fn confirm_import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+        confirmation: &LegacySafeImportConfirmation,
+        now_ms: i64,
+    ) -> Result<LegacySafeImportOutcome, BackupError> {
+        self.service
+            .confirm_import_preserving_legacy_todos(package, confirmation, now_ms)
     }
 
     /// 待办退役后可选用的保护导入/恢复路径（保留现有 [`Self::import`] 的整库替换语义）。

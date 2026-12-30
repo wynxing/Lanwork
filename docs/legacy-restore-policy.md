@@ -6,10 +6,24 @@
 
 - 现有入口 `BackupCommands::import(&self, package, now_ms)` 保持整库替换语义不变，继续兼容现有调用方。
 - 新增可选入口（与现有 `import` 共用内部 `apply` 与 `import_holding` 实现）：
-  - `BackupCommands::inspect_preserving_legacy_todos(&self, package) -> Result<LegacySafeImportPreview, BackupError>`：只读预览，不写盘、不创建备份。
-  - `BackupCommands::import_preserving_legacy_todos(&self, package, now_ms) -> Result<LegacySafeImportOutcome, BackupError>`：执行受保护恢复，返回 `overview`、`rollback_backup`（`backups/import-<now_ms>.zip` 路径）和 `LegacyTodoRestoreReport`。
+  - `BackupCommands::inspect_preserving_legacy_todos(&self, package) -> Result<LegacySafeImportPreview, BackupError>`：只读预览，不写盘、不创建备份（保留 `#230` 兼容）。
+  - `BackupCommands::import_preserving_legacy_todos(&self, package, now_ms) -> Result<LegacySafeImportOutcome, BackupError>`：执行受保护恢复，返回 `overview`、`rollback_backup`（`backups/import-<now_ms>.zip` 路径）和 `LegacyTodoRestoreReport`（保留 `#230` 兼容）。
+  - `BackupCommands::prepare_import_preserving_legacy_todos(&self, package) -> Result<LegacySafeImportConfirmation, BackupError>`：只读预览并返回绑定本次预览的受保护确认凭据（私有字段封装包原始字节 SHA-256、数据目录身份、本地历史快照指纹及确认报告，供后续应用确认链路接入）。
+  - `BackupCommands::confirm_import_preserving_legacy_todos(&self, package, confirmation, now_ms) -> Result<LegacySafeImportOutcome, BackupError>`：执行绑定预览的受保护恢复。
   - `restore_report_text(&LegacyTodoRestoreReport) -> String`：供界面或调用方直接展示的结果摘要。
 - `todos/*.json` 和 `todo-float.json` 继续保留在常规备份与导出白名单中。
+
+## 预览绑定与确认保护（`prepare` / `confirm`）
+
+为防止「只读预览 → 用户确认」期间源压缩包被同路径替换、篡改、损坏，或本机历史/数据目录发生漂移，后续应用层应优先使用预览绑定入口：
+
+1. **单次读取与原始字节 SHA-256 绑定**：`prepare_import_preserving_legacy_todos` 读取一次 ZIP 并计算原始字节 SHA-256；`confirm_import_preserving_legacy_todos` 对 `package` 只做一次读取，先核对实际即将应用的同一次读取字节 SHA-256 与预览凭据一致，再从该内存缓冲直接解析与执行导入，校验后绝不再次读取 ZIP。不依赖路径字符串、修改时间、文件大小或概览计数判定一致（可准确拦截同名空包替换、同概览不同便签正文/不同工具脚本及字节损坏）。
+2. **写锁内状态复核**：在 `Store::with_write_lock` 内重新校验：
+   - 数据目录身份（词法绝对路径与规范化真实路径）与预览时一致（拦截 `data_dir` 迁移、跨库确认及符号链接切换）；
+   - 本地历史待办、`todo-float.json`、收纳关联与 `todo-purge-pending.json` 仍可严格读取且无新增损坏；
+   - 本地历史快照指纹（覆盖合法历史文件原字节、收纳关联、`todo-purge-pending.json` 计数与已隔离文件清单）及 `LegacyTodoRestoreReport` 处理决策与确认时完全一致。
+3. **写前拒绝**：上述任一校验失败（包内容变化/损坏、数据目录变化、本地历史变化或损坏）时，均在创建 `backups/import-*.zip` 回滚包、写入 `import.pending` 或修改任何磁盘文件前直接返回明确错误（要求重新预览）；既有回滚包冲突时仍保持非覆盖原子递增行为（`-1.zip`、`-2.zip`…），失败路径不触发回滚包创建。
+4. **私有封装与取消**：`LegacySafeImportConfirmation` 所有内部字段私有（仅提供只读访问器 `preview()`、`package_sha256()`、`package_sha256_hex()`、`data_dir()`），取消时直接丢弃即可，零写入。既有 `inspect_preserving_legacy_todos`、`import_preserving_legacy_todos` 与 `import` API 保持完全兼容。
 
 ## 恢复规则（写入与删除两个分支）
 

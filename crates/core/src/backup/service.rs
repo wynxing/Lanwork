@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use super::error::BackupError;
 use super::legacy_todos::{self, LegacyAudit};
 use super::package::{self, Kind, PackageOverview, PackagePreview};
@@ -68,11 +70,66 @@ pub struct LegacyTodoRestoreReport {
     pub complete: bool,
 }
 
+const ERR_PREVIEW_PACKAGE_CHANGED: &str = "备份包内容已变化或损坏，请重新预览";
+const ERR_PREVIEW_DATA_DIR_CHANGED: &str = "数据目录已变化，请重新预览";
+const ERR_PREVIEW_LOCAL_CHANGED: &str = "本地历史待办状态已变化，请重新预览";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DataDirIdentity {
+    lexical: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl DataDirIdentity {
+    fn capture(store: &Store) -> Result<Self, BackupError> {
+        let raw = store.data_dir();
+        let lexical = storage::absolute_lexical(&raw)?;
+        let canonical = std::fs::canonicalize(&raw)
+            .ok()
+            .map(|path| storage::fs_logical_path(&path));
+        Ok(Self { lexical, canonical })
+    }
+}
+
 /// 退役后恢复路径的只读预览结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacySafeImportPreview {
     pub preview: PackagePreview,
     pub legacy: LegacyTodoRestoreReport,
+}
+
+/// 绑定只读预览的受保护恢复确认凭据（#211）。
+///
+/// 内部封装预览实际读取到的压缩包原始字节 SHA-256、预览时的数据目录身份、
+/// 以及本地历史快照指纹与恢复报告；字段私有，调用方不能伪造或篡改。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySafeImportConfirmation {
+    preview: LegacySafeImportPreview,
+    package_sha256: [u8; 32],
+    data_dir: DataDirIdentity,
+    local_legacy_sha256: [u8; 32],
+}
+
+impl LegacySafeImportConfirmation {
+    #[must_use]
+    pub fn preview(&self) -> &LegacySafeImportPreview {
+        &self.preview
+    }
+
+    #[must_use]
+    pub fn package_sha256(&self) -> &[u8; 32] {
+        &self.package_sha256
+    }
+
+    #[must_use]
+    pub fn package_sha256_hex(&self) -> String {
+        hex_lower(&self.package_sha256)
+    }
+
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir.lexical
+    }
 }
 
 /// 退役后恢复路径的执行结果。
@@ -287,20 +344,90 @@ impl BackupService {
         &self,
         package: &Path,
     ) -> Result<LegacySafeImportPreview, BackupError> {
-        let files = read_zip(package)?;
+        Ok(self
+            .prepare_import_preserving_legacy_todos(package)?
+            .preview)
+    }
+
+    /// 退役后导入/恢复路径的只读预览，返回绑定本次 ZIP 原始字节 SHA-256、
+    /// 数据目录身份与本地历史快照的受保护确认凭据（不写盘、不创建备份）。
+    pub fn prepare_import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+    ) -> Result<LegacySafeImportConfirmation, BackupError> {
+        let (bytes, package_sha256) = read_zip_bytes_and_sha256(package)?;
+        let files = zipstore::read_stored(&bytes)?;
         let overview = package::inspect_files(&files)?;
         let pkg_audit = legacy_todos::audit_package_legacy(&files);
         pkg_audit.ensure_valid(true)?;
-        let local_audit = self.store.with_write_lock(|| {
-            Ok::<_, BackupError>(legacy_todos::audit_local_legacy(&self.store))
+        let (data_dir, local_legacy_sha256, legacy) = self.store.with_write_lock(|| {
+            let data_dir = DataDirIdentity::capture(&self.store)?;
+            let local_audit = legacy_todos::audit_local_legacy(&self.store);
+            local_audit.ensure_valid(false)?;
+            let local_legacy_sha256 = local_legacy_fingerprint(&local_audit);
+            let (legacy, _) = plan_legacy_restore(&local_audit, &pkg_audit);
+            Ok::<_, BackupError>((data_dir, local_legacy_sha256, legacy))
         })?;
-        local_audit.ensure_valid(false)?;
-        let (legacy, _) = plan_legacy_restore(&local_audit, &pkg_audit);
-        Ok(LegacySafeImportPreview {
-            preview: PackagePreview {
-                overview,
-                tools: tools::preview_copies(&files),
+        Ok(LegacySafeImportConfirmation {
+            preview: LegacySafeImportPreview {
+                preview: PackagePreview {
+                    overview,
+                    tools: tools::preview_copies(&files),
+                },
+                legacy,
             },
+            package_sha256,
+            data_dir,
+            local_legacy_sha256,
+        })
+    }
+
+    /// 确认执行与只读预览绑定的受保护导入/恢复路径（与 [`Self::import`] 共用写入与回滚实现）。
+    ///
+    /// - 单次读取 `package` 并核对实际即将应用的原始字节 SHA-256 与预览一致，不在校验后重读 ZIP。
+    /// - 在写锁内核验数据目录身份、本地历史完整性、本地历史审计指纹以及恢复报告/决策一致。
+    /// - 若发生替换、变化或损坏，会在创建回滚包、`import.pending` 或修改任何磁盘文件前拒绝并要求重新预览。
+    pub fn confirm_import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+        confirmation: &LegacySafeImportConfirmation,
+        now_ms: i64,
+    ) -> Result<LegacySafeImportOutcome, BackupError> {
+        let (bytes, digest) = read_zip_bytes_and_sha256(package)?;
+        if digest != confirmation.package_sha256 {
+            return Err(BackupError::Rejected(ERR_PREVIEW_PACKAGE_CHANGED));
+        }
+        let files = zipstore::read_stored(&bytes)?;
+        let overview = package::inspect_files(&files)?;
+        let pkg_audit = legacy_todos::audit_package_legacy(&files);
+        pkg_audit.ensure_valid(true)?;
+        let (events, rollback_backup, legacy) = self.store.with_write_lock(|| {
+            let current_data_dir = DataDirIdentity::capture(&self.store)?;
+            if current_data_dir != confirmation.data_dir {
+                return Err(BackupError::Rejected(ERR_PREVIEW_DATA_DIR_CHANGED));
+            }
+            let local_audit = legacy_todos::audit_local_legacy(&self.store);
+            local_audit.ensure_valid(false)?;
+            let current_local_sha256 = local_legacy_fingerprint(&local_audit);
+            let (legacy, restore_package_legacy) = plan_legacy_restore(&local_audit, &pkg_audit);
+            if current_local_sha256 != confirmation.local_legacy_sha256
+                || legacy != confirmation.preview.legacy
+            {
+                return Err(BackupError::Rejected(ERR_PREVIEW_LOCAL_CHANGED));
+            }
+            let mode = ApplyMode::PreserveLegacyTodos {
+                restore_package_legacy,
+            };
+            let (events, rollback_backup) = self.import_holding(&files, now_ms, mode)?;
+            Ok::<_, BackupError>((events, rollback_backup, legacy))
+        })?;
+        self.store.reload_memories()?;
+        for event in events {
+            self.store.publish_change(event);
+        }
+        Ok(LegacySafeImportOutcome {
+            overview,
+            rollback_backup,
             legacy,
         })
     }
@@ -707,12 +834,75 @@ fn change_for(name: &str) -> Option<EntityChanged> {
 }
 
 pub(crate) fn read_zip(path: &Path) -> Result<Vec<StoredFile>, BackupError> {
+    let (bytes, _) = read_zip_bytes_and_sha256(path)?;
+    zipstore::read_stored(&bytes)
+}
+
+fn read_zip_bytes_and_sha256(path: &Path) -> Result<(Vec<u8>, [u8; 32]), BackupError> {
     let len = storage::fs_file_len(path).map_err(|_| BackupError::io("无法读取", path))?;
     if len > zipstore::PACKAGE_MAX_BYTES {
         return Err(BackupError::Rejected("压缩包过大"));
     }
     let bytes = storage::fs_read(path).map_err(|_| BackupError::io("无法读取", path))?;
-    zipstore::read_stored(&bytes)
+    if bytes.len() as u64 > zipstore::PACKAGE_MAX_BYTES {
+        return Err(BackupError::Rejected("压缩包过大"));
+    }
+    let digest = sha256_bytes(&bytes);
+    Ok((bytes, digest))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn local_legacy_fingerprint(local: &LegacyAudit) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lanwork-local-legacy-v1\0");
+    hasher.update((local.files.len() as u64).to_le_bytes());
+    for (name, bytes) in &local.files {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    hasher.update((local.shelf_links.len() as u64).to_le_bytes());
+    for (name, link) in &local.shelf_links {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((link.todo_ids.len() as u64).to_le_bytes());
+        for id in &link.todo_ids {
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+        }
+        match &link.legacy_todo_id {
+            None => hasher.update([0u8]),
+            Some(value) => {
+                hasher.update([1u8]);
+                let raw = serde_json::to_vec(value).unwrap_or_default();
+                hasher.update((raw.len() as u64).to_le_bytes());
+                hasher.update(&raw);
+            }
+        }
+    }
+    hasher.update((local.pending_purge_queue_count as u64).to_le_bytes());
+    let mut quarantined = local.quarantined_files.clone();
+    quarantined.sort();
+    hasher.update((quarantined.len() as u64).to_le_bytes());
+    for name in quarantined {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+    }
+    hasher.finalize().into()
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
