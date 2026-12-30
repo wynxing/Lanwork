@@ -42,6 +42,7 @@ export struct SettingsBackup {
 export struct ImportLine {
     text: string,
     heading: bool,
+    warning: bool,
 }
 
 export global SettingsPageData {
@@ -89,8 +90,21 @@ export global SettingsPageData {
     in property <bool> import-confirming: false;
     in property <string> import-overview;
     in property <[ImportLine]> import-lines;
+    in property <string> import-status: "";
+    in property <[ImportLine]> import-result-lines;
+    in property <bool> import-result-error: false;
     in property <bool> import-recovered: false;
     in property <[SettingsBackup]> backups;
+    in property <string> legacy-export-action: "导出历史待办";
+    in property <bool> legacy-export-enabled: false;
+    in property <string> legacy-zip-action: "选择备份 ZIP";
+    in property <bool> legacy-zip-enabled: true;
+    in property <string> legacy-status: "";
+    in property <string> legacy-zip-status: "";
+    in property <bool> legacy-zip-error: false;
+    in property <string> legacy-detail: "";
+    in property <bool> legacy-error: false;
+    in property <bool> legacy-detail-error: false;
     in property <string> version-text: "0.2.0";
     in property <string> update-status;
     in property <bool> update-status-error: false;
@@ -116,6 +130,8 @@ export global SettingsPageData {
     callback confirm-import();
     callback cancel-import();
     callback restore-backup(int);
+    callback export-legacy-todos();
+    callback extract-legacy-todos-from-zip();
     callback update-clicked();
 
     in property <[SettingsHiddenApp]> hidden-apps;
@@ -154,6 +170,68 @@ export global SettingsPageData {
     in-out property <SettingsLayoutBox> apps-refresh-row;
     in-out property <SettingsLayoutBox> apps-refresh-btn;
     in-out property <SettingsLayoutBox> apps-refresh-status-box;
+    in-out property <SettingsLayoutBox> data-scroll-box;
+    in-out property <SettingsLayoutBox> import-row;
+    in-out property <SettingsLayoutBox> import-tools-box;
+    in-out property <SettingsLayoutBox> import-result-box;
+    in-out property <SettingsLayoutBox> legacy-export-row;
+    in-out property <SettingsLayoutBox> legacy-export-btn;
+    in-out property <SettingsLayoutBox> legacy-zip-row;
+    in-out property <SettingsLayoutBox> legacy-zip-btn;
+    in-out property <SettingsLayoutBox> legacy-detail-box;
+    in-out property <bool> legacy-export-focused: false;
+    in-out property <bool> legacy-zip-focused: false;
+}
+
+// 与 Btn 同尺寸和外观，额外支持键盘聚焦、Enter/Space 触发与可访问名称，Esc 放行给面板。
+component ActionBtn inherits Rectangle {
+    in property <string> text;
+    in property <Ink> c;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: scope.has-focus;
+    callback clicked();
+
+    height: 30px;
+    width: label.preferred-width + 20px;
+    border-radius: 6px;
+    background: enabled && (touch.has-hover || scope.has-focus) ? c.hover : transparent;
+    border-width: 1px;
+    border-color: enabled && scope.has-focus ? c.accent : c.divider;
+    accessible-role: button;
+    accessible-label: root.text;
+
+    scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                return reject;
+            }
+            if root.enabled && (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    label := Text {
+        x: 10px;
+        text: root.text;
+        color: !enabled ? c.tertiary : c.ink;
+        font-size: 13px;
+        vertical-alignment: center;
+        height: 100%;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
 }
 
 component Row inherits Rectangle {
@@ -395,11 +473,52 @@ component TodoPage inherits Rectangle {
 component DataPage inherits Rectangle {
     in property <Ink> c;
 
-    VerticalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        padding-top: 8px;
-        alignment: start;
+    function hidden-box() -> SettingsLayoutBox {
+        { shown: false, x: 0px, y: 0px, w: 0px, h: 0px }
+    }
+
+    function layout-box(x: length, y: length, w: length, h: length) -> SettingsLayoutBox {
+        { shown: true, x: x, y: y, w: w, h: h }
+    }
+
+    property <bool> legacy-detail-on: SettingsPageData.legacy-detail != "";
+    changed legacy-detail-on => {
+        if !legacy-detail-on {
+            SettingsPageData.legacy-detail-box = root.hidden-box();
+        }
+    }
+
+    property <bool> import-tools-on: SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0;
+    changed import-tools-on => {
+        if !import-tools-on {
+            SettingsPageData.import-tools-box = root.hidden-box();
+        }
+    }
+
+    property <bool> import-result-on: SettingsPageData.import-result-lines.length > 0;
+    changed import-result-on => {
+        if !import-result-on {
+            SettingsPageData.import-result-box = root.hidden-box();
+        }
+    }
+
+    data-scroll := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: data-col.preferred-height;
+
+        property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
+        changed geom => {
+            SettingsPageData.data-scroll-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+        }
+
+        data-col := VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 12px;
+            alignment: start;
 
         Row {
             name: "数据目录";
@@ -462,9 +581,14 @@ component DataPage inherits Rectangle {
             }
         }
 
-        Row {
+        import-row := Row {
             name: "导入";
             c: root.c;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
 
             // 确认时右侧是「取消」和「确认导入」。概览在标签和按钮之间，放不下就省略。
             HorizontalLayout {
@@ -474,6 +598,16 @@ component DataPage inherits Rectangle {
                 height: 30px;
                 spacing: 8px;
                 alignment: end;
+
+                if !SettingsPageData.import-confirming && SettingsPageData.import-status != "": Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: SettingsPageData.import-status;
+                    color: SettingsPageData.import-result-error ? root.c.critical : root.c.secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
 
                 if SettingsPageData.import-confirming: Text {
                     horizontal-stretch: 1;
@@ -509,24 +643,70 @@ component DataPage inherits Rectangle {
             }
         }
 
-        // 名称用正文色，权限句子和「不会恢复」用次要色，和这一页的字号相同。多了就在这块里滚动。
-        if SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0: import-tools := Flickable {
-            property <length> row-h: 22px;
-
-            height: min(154px, SettingsPageData.import-lines.length * row-h);
+        // 按「本机保留/恢复与跳过」「收纳与隔离风险」「回滚包相对位置」分行，普通信息用常规文字色，异常/风险用警示色。
+        // 紧贴导入/确认行下方，确保确认态下保留预览时发生可重试失败也能立即可见，不与预览层重叠也不重复报错。
+        if SettingsPageData.import-result-lines.length > 0: import-result-scroll := Flickable {
+            height: min(176px, import-result-col.preferred-height);
             content-width: self.width;
-            content-height: SettingsPageData.import-lines.length * row-h;
+            content-height: import-result-col.preferred-height;
 
-            for line[index] in SettingsPageData.import-lines: Text {
-                y: index * import-tools.row-h;
-                x: line.heading ? 0px : 12px;
-                width: import-tools.width - (line.heading ? 0px : 12px);
-                height: import-tools.row-h;
-                text: line.text;
-                color: line.heading ? root.c.ink : root.c.secondary;
-                font-size: line.heading ? 14px : 13px;
-                vertical-alignment: center;
-                overflow: elide;
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-result-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            import-result-col := VerticalLayout {
+                width: import-result-scroll.width;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 3px;
+
+                for line in SettingsPageData.import-result-lines: Rectangle {
+                    height: res-line-text.preferred-height;
+
+                    res-line-text := Text {
+                        x: 0px;
+                        width: parent.width;
+                        text: line.text;
+                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
+                        font-size: line.heading ? 13px : 12px;
+                        font-weight: line.heading ? 600 : 400;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // 工具权限与历史待办/收纳预览。长内容自动换行，超出高度时在这块里滚动。
+        if SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0: import-tools := Flickable {
+            height: min(176px, import-lines-col.preferred-height);
+            content-width: self.width;
+            content-height: import-lines-col.preferred-height;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-tools-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            import-lines-col := VerticalLayout {
+                width: import-tools.width;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 3px;
+
+                for line in SettingsPageData.import-lines: Rectangle {
+                    height: line-text.preferred-height;
+
+                    line-text := Text {
+                        x: line.heading ? 0px : 12px;
+                        width: parent.width - (line.heading ? 0px : 12px);
+                        text: line.text;
+                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
+                        font-size: line.heading ? 13px : 12px;
+                        font-weight: line.heading ? 600 : 400;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
 
@@ -577,6 +757,98 @@ component DataPage inherits Rectangle {
                     background: root.c.divider;
                 }
             }
+        }
+
+        legacy-export-row := Row {
+            name: "历史待办";
+            c: root.c;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + legacy-export-btn.absolute-position.x + legacy-export-btn.absolute-position.y + legacy-export-btn.width + legacy-export-btn.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.legacy-export-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                SettingsPageData.legacy-export-btn = root.layout-box(legacy-export-btn.absolute-position.x, legacy-export-btn.absolute-position.y, legacy-export-btn.width, legacy-export-btn.height);
+            }
+
+            legacy-export-btn := ActionBtn {
+                x: parent.width - self.width;
+                y: (parent.height - self.height) / 2;
+                text: SettingsPageData.legacy-export-action;
+                enabled: SettingsPageData.legacy-export-enabled;
+                c: root.c;
+                changed has-focus => {
+                    SettingsPageData.legacy-export-focused = self.has-focus;
+                }
+                clicked => {
+                    SettingsPageData.export-legacy-todos();
+                }
+            }
+
+            if SettingsPageData.legacy-status != "": Text {
+                x: 120px;
+                width: max(0px, parent.width - 120px - legacy-export-btn.width - 8px);
+                height: parent.height - 1px;
+                text: SettingsPageData.legacy-status;
+                color: SettingsPageData.legacy-error ? root.c.critical : root.c.secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        legacy-zip-row := Row {
+            name: "从旧备份提取";
+            c: root.c;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + legacy-zip-btn.absolute-position.x + legacy-zip-btn.absolute-position.y + legacy-zip-btn.width + legacy-zip-btn.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.legacy-zip-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                SettingsPageData.legacy-zip-btn = root.layout-box(legacy-zip-btn.absolute-position.x, legacy-zip-btn.absolute-position.y, legacy-zip-btn.width, legacy-zip-btn.height);
+            }
+
+            legacy-zip-btn := ActionBtn {
+                x: parent.width - self.width;
+                y: (parent.height - self.height) / 2;
+                text: SettingsPageData.legacy-zip-action;
+                enabled: SettingsPageData.legacy-zip-enabled;
+                c: root.c;
+                changed has-focus => {
+                    SettingsPageData.legacy-zip-focused = self.has-focus;
+                }
+                clicked => {
+                    SettingsPageData.extract-legacy-todos-from-zip();
+                }
+            }
+
+            if SettingsPageData.legacy-zip-status != "": Text {
+                x: 120px;
+                width: max(0px, parent.width - 120px - legacy-zip-btn.width - 8px);
+                height: parent.height - 1px;
+                text: SettingsPageData.legacy-zip-status;
+                color: SettingsPageData.legacy-zip-error ? root.c.critical : root.c.secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if SettingsPageData.legacy-detail != "": Rectangle {
+            height: legacy-detail-text.preferred-height + 12px;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.legacy-detail-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            legacy-detail-text := Text {
+                x: 0px;
+                y: 6px;
+                width: parent.width;
+                text: SettingsPageData.legacy-detail;
+                color: SettingsPageData.legacy-detail-error ? root.c.critical : root.c.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
         }
     }
 }

@@ -58,6 +58,7 @@
 - **坏历史严格拒绝**：在写入 `import.pending` 或修改任何磁盘文件前，对本机与包内的 `todos/*.json`、`todo-float.json`、`shelves/*.json` 与本机 `todo-purge-pending.json` 进行严格审计。遇到语法错误、非对象、不支持的 `schemaVersion`（含 `todo-purge-pending.json` 的非 1 版本，不影响 `#229` 只读导出原有的宽容告警）、非法待办文件名、非 UTF-8 文件名、`items`/`completed`/`deletedAt`/`todoId`/`todoIds`/`ids` 类型异常，`todo-float.json` 的 `floatWindow`/`floatDock`/`floatStack`/`floatShown` 格式异常，或读取失败时，直接返回 `BackupError`，不跳过、不改写、不报告为完整/清空/隔离；可缺省/null 字段与未知扩展字段均允许并原样保留。
 - **既有隔离文件**：`todos/*.corrupt-*` 与 `todo-float.json.corrupt-*` 保持原样、不读取、不删除，并使本地视为非空、`complete` 为 `false`，防止静默伪装为完整历史或空库。
 - **`import.pending` 精确回滚不变**：导入期间写盘失败或启动恢复 `import.pending` 时，仍走 `ApplyMode::ExactRollback`，按 `backups/import-<now_ms>.zip` 的原字节恢复并清除新增文件，不清除密钥。
+- **写盘完成后的内存重载失败（`BackupError::ReloadAfterImport`）**：受保护恢复（`confirm_import_preserving_legacy_todos` 与 `import_preserving_legacy_todos`）在 `import_holding` 已经替换磁盘、清除 `import.pending` 并生成回滚包之后，若 `Store::reload_memories()` 返回错误，不会再丢弃回滚包信息，而是返回 `BackupError::ReloadAfterImport { outcome: Box<LegacySafeImportOutcome>, source }`（不发布变更事件，避免订阅者读取失效内存）。调用方必须将其视为「已写入磁盘但部分未生效」：清除待确认凭据、展示实际 `rollback_backup` 相对路径与脱敏错误、不把失效内存缓存当作新配置重新应用、不按未写入重试或重开导入前工具窗口，并刷新历史待办检查。真正写前拒绝与 `import_holding` 内已回滚的失败仍返回原 `BackupError` 语义。
 
 ## 验证范围与边界
 

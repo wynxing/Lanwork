@@ -249,6 +249,7 @@ fn backup_export_and_import_buttons_ask_and_do_not_run_when_disabled() {
         .map(|index| ImportLine {
             text: format!("第 {index} 行").into(),
             heading: index % 3 == 0,
+            warning: false,
         })
         .collect();
     data.set_import_lines(ModelRc::new(VecModel::from(lines)));

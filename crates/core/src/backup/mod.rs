@@ -30,3 +30,5 @@ pub use service::{
     LegacyTodoRestoreReport, ListedBackup, restore_report_text,
 };
 pub use tools::{ConfirmationLine, RestoreTool};
+
+pub(crate) use service::civil_from_days;

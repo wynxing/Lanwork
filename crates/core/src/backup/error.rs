@@ -19,6 +19,12 @@ pub enum BackupError {
         path: PathBuf,
         action: &'static str,
     },
+    /// 磁盘替换已完成并生成回滚包、清除 `import.pending`，但随后的内存重载失败。
+    /// 调用方不得按未写入失败重试或重开导入前工具窗口，也不得把失效内存缓存当作新配置应用。
+    ReloadAfterImport {
+        outcome: Box<super::service::LegacySafeImportOutcome>,
+        source: storage::Error,
+    },
 }
 
 impl BackupError {
@@ -48,6 +54,7 @@ impl std::fmt::Display for BackupError {
             Self::Rejected(message) => write!(f, "{message}"),
             Self::Entry { name, message } => write!(f, "{message}：{name}"),
             Self::Io { path, action } => write!(f, "{action}：{}", path.display()),
+            Self::ReloadAfterImport { .. } => write!(f, "导入已写入磁盘，但内存重载失败"),
         }
     }
 }
@@ -56,6 +63,7 @@ impl std::error::Error for BackupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(err) => Some(err),
+            Self::ReloadAfterImport { source, .. } => Some(source),
             _ => None,
         }
     }

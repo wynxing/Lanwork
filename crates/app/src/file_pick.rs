@@ -22,7 +22,33 @@ const CANNOT_PICK: &str = "不能选择文件";
 /// 导出的保存位置。取消返回 `Ok(None)`。建议文件名是 `Lanwork.zip`。
 pub(crate) fn pick_export(owner: HWND) -> Result<Option<PathBuf>, String> {
     // SAFETY: 对话框在界面线程上显示。本函数初始化的 COM 在返回前释放。
-    unsafe { with_com(|| show_save(owner)) }
+    unsafe { with_com(|| show_save(owner, "导出", "导出", "zip", "Lanwork.zip", true)) }
+}
+
+/// 历史待办 JSON 的保存位置。底层拒绝覆盖已有文件，因此不弹出误导性的覆盖确认框。
+pub(crate) fn pick_legacy_todo_save(
+    owner: HWND,
+    suggested_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    // SAFETY: 与 [`pick_export`] 相同。
+    unsafe {
+        with_com(|| {
+            show_save(
+                owner,
+                "导出历史待办",
+                "JSON 文件",
+                "json",
+                suggested_name,
+                false,
+            )
+        })
+    }
+}
+
+/// 从旧备份提取历史待办时选择的源 ZIP。取消返回 `Ok(None)`。只接受已经存在的文件。
+pub(crate) fn pick_legacy_todo_package(owner: HWND) -> Result<Option<PathBuf>, String> {
+    // SAFETY: 与 [`pick_export`] 相同。
+    unsafe { with_com(|| show_open(owner, "选择旧备份 ZIP", "zip")) }
 }
 
 /// 导入的压缩包。取消返回 `Ok(None)`。只接受已经存在的文件。
@@ -50,26 +76,30 @@ unsafe fn with_com(
     result
 }
 
-unsafe fn show_save(owner: HWND) -> Result<Option<PathBuf>, String> {
+unsafe fn show_save(
+    owner: HWND,
+    title: &str,
+    filter_name: &str,
+    ext: &str,
+    suggested_name: &str,
+    prompt_overwrite: bool,
+) -> Result<Option<PathBuf>, String> {
     // SAFETY: FileSaveDialog 是系统里的进程内类。
     let dialog: IFileSaveDialog = unsafe {
         CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(|_| CANNOT_PICK)?
     };
     // SAFETY: dialog 是上面刚创建的接口。
-    let options = unsafe { dialog.GetOptions() }.map_err(|_| CANNOT_PICK.to_owned())?;
-    unsafe {
-        dialog.SetOptions(
-            options
-                | FOS_FORCEFILESYSTEM
-                | FOS_PATHMUSTEXIST
-                | FOS_OVERWRITEPROMPT
-                | FOS_NOCHANGEDIR,
-        )
+    let mut options = unsafe { dialog.GetOptions() }.map_err(|_| CANNOT_PICK.to_owned())?;
+    options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+    if prompt_overwrite {
+        options |= FOS_OVERWRITEPROMPT;
+    } else {
+        options &= !FOS_OVERWRITEPROMPT;
     }
-    .map_err(|_| CANNOT_PICK.to_owned())?;
+    unsafe { dialog.SetOptions(options) }.map_err(|_| CANNOT_PICK.to_owned())?;
     // 筛选字符串要活到对话框关闭。SetFileTypes 复制结构体，不保证复制字符串。
-    let filter = unsafe { prepare_filter(&dialog, "导出", "zip") }?;
-    let suggested = HSTRING::from("Lanwork.zip");
+    let filter = unsafe { prepare_filter_named(&dialog, title, filter_name, ext) }?;
+    let suggested = HSTRING::from(suggested_name);
     unsafe { dialog.SetFileName(&suggested) }.map_err(|_| CANNOT_PICK.to_owned())?;
     let picked = finish(&dialog, owner);
     drop(filter);
@@ -106,8 +136,17 @@ unsafe fn prepare_filter(
     title: &str,
     ext: &str,
 ) -> Result<FileFilter, String> {
+    unsafe { prepare_filter_named(dialog, title, ext, ext) }
+}
+
+unsafe fn prepare_filter_named(
+    dialog: &IFileDialog,
+    title: &str,
+    filter_name: &str,
+    ext: &str,
+) -> Result<FileFilter, String> {
     let filter = FileFilter {
-        name: HSTRING::from(ext),
+        name: HSTRING::from(filter_name),
         spec: HSTRING::from(format!("*.{ext}")),
         ext: HSTRING::from(ext),
         title: HSTRING::from(title),
