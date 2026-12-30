@@ -25,8 +25,8 @@ pub use legacy_todos::{
 pub use migrate::{MigrateError, MigratePhase, MigrateProgress, migrate_data_dir, progress_text};
 pub use package::{PackageOverview, PackagePreview, overview_text};
 pub use service::{
-    BackupKind, LaunchBackup, LegacyConflictKind, LegacyFileConflict, LegacySafeImportOutcome,
-    LegacySafeImportPreview, LegacyTodoRestoreDisposition, LegacyTodoRestoreReport, ListedBackup,
-    restore_report_text,
+    BackupKind, LaunchBackup, LegacyConflictKind, LegacyFileConflict, LegacySafeImportConfirmation,
+    LegacySafeImportOutcome, LegacySafeImportPreview, LegacyTodoRestoreDisposition,
+    LegacyTodoRestoreReport, ListedBackup, restore_report_text,
 };
 pub use tools::{ConfirmationLine, RestoreTool};
