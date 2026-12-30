@@ -26,10 +26,9 @@ use lanwork_core::dispatch::Dispatch;
 use lanwork_core::external_ai::ExternalAi;
 use lanwork_core::panel::{
     SafeImportConfirmOutcome, SafeImportError, SafeImportState, change_hot_corner,
-    change_launch_at_startup, change_quiet_hours, change_theme,
-    change_web_search_engine, hot_corner_at, hot_corner_titles, 
-    rollback_display_path, sanitize_post_import_error, settings_rows, startup_error_text, theme_at,
-    theme_titles, web_engine_at, web_engine_titles,
+    change_launch_at_startup, change_quiet_hours, change_theme, change_web_search_engine,
+    hot_corner_at, hot_corner_titles, rollback_display_path, sanitize_post_import_error,
+    settings_rows, startup_error_text, theme_at, theme_titles, web_engine_at, web_engine_titles,
 };
 use lanwork_core::shell::{EndReason, HotkeyRecording, HotkeyRole, Recorded};
 use lanwork_core::storage::{ENV_DATA_DIR, Store};

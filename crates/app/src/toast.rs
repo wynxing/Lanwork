@@ -1,4 +1,4 @@
-//! 到期通知的系统弹窗，以及安装版的点击激活。
+//! 扩展通知的系统弹窗，以及安装版的点击激活。
 //!
 //! 用 WinRT `ToastNotificationManager`。不使用 Windows App SDK。
 //! 安装版在平台线程注册激活类对象，便携版只补显示名，不注册点击。
@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lanwork_core::storage::Store;
-use lanwork_core::todos::{DueReminder, toast_launch, toast_xml};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_POINTER};
@@ -42,11 +41,6 @@ thread_local! {
     static STORE: RefCell<Option<Store>> = const { RefCell::new(None) };
 }
 
-fn pending() -> &'static Mutex<Vec<String>> {
-    static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    &PENDING
-}
-
 fn lock(mutex: &Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
     mutex
         .lock()
@@ -56,7 +50,7 @@ fn lock(mutex: &Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
 /// 通用通知初始化，独立于待办提醒调度。
 ///
 /// 在 `panel::install` 之后调用一次：设置进程标识、便携版显示名，并在事件循环起来后
-/// 恢复安装版激活器、刷新启动期积压的运行时错误与待处理通知点击。
+/// 恢复安装版激活器、刷新启动期积压的运行时错误。
 pub(crate) fn install(store: Store, installed: bool) {
     let first = !INSTALLED.swap(true, Ordering::AcqRel);
     STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
@@ -70,10 +64,7 @@ pub(crate) fn install(store: Store, installed: bool) {
                 crate::platform::request_resume_activator();
             }
             flush_runtime_errors();
-            flush_pending();
         });
-    } else {
-        flush_pending();
     }
 }
 
@@ -127,16 +118,6 @@ fn xml_escape(text: &str) -> String {
         }
     }
     out
-}
-
-pub(crate) fn show_one(item: &DueReminder) -> Result<(), String> {
-    let xml = toast_xml(std::slice::from_ref(item)).ok_or("通知没有内容")?;
-    show_xml(&xml)
-}
-
-pub(crate) fn show_missed(items: &[DueReminder]) -> Result<(), String> {
-    let xml = toast_xml(items).ok_or("通知没有内容")?;
-    show_xml(&xml)
 }
 
 fn show_xml(xml: &str) -> Result<(), String> {
@@ -229,36 +210,6 @@ pub(crate) fn revoke_activator() {
     }
 }
 
-fn drain_if_ready<T>(ready: bool, items: &mut Vec<T>) -> Vec<T> {
-    if !ready {
-        return Vec::new();
-    }
-    std::mem::take(items)
-}
-
-fn queue_activation(args: &str, pending: &mut Vec<String>) -> bool {
-    if toast_launch(args).is_none() {
-        return false;
-    }
-    pending.push(args.trim().to_owned());
-    true
-}
-
-fn flush_pending() {
-    let ready = INSTALLED.load(Ordering::Acquire);
-    let ids = drain_if_ready(ready, &mut lock(pending()));
-    for id in ids {
-        crate::panel::open_from_notification(&id);
-    }
-}
-
-fn note_activation(args: &str) {
-    if !queue_activation(args, &mut lock(pending())) {
-        return;
-    }
-    let _ = slint::invoke_from_event_loop(flush_pending);
-}
-
 #[implement(IClassFactory)]
 struct Factory;
 
@@ -297,21 +248,13 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
     fn Activate(
         &self,
         _app_user_model_id: &PCWSTR,
-        invoked_args: &PCWSTR,
+        _invoked_args: &PCWSTR,
         _data: *const NOTIFICATION_USER_INPUT_DATA,
         _count: u32,
     ) -> windows::core::Result<()> {
-        let args = pcwstr_string(invoked_args);
-        note_activation(&args);
+        // 旧版待办的 launch 参数不再定位面板。工具通知也只需确认收到点击。
         Ok(())
     }
-}
-
-fn pcwstr_string(value: &PCWSTR) -> String {
-    if value.is_null() {
-        return String::new();
-    }
-    unsafe { value.to_string() }.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -328,20 +271,5 @@ mod tests {
         let empty = text_toast_xml("标题", &[]);
         assert!(!empty.contains("launch="));
         assert!(empty.contains("<text>标题</text><text></text>"));
-    }
-
-    #[test]
-    fn pending_activations_wait_until_ready_and_drain_once() {
-        let mut queue = Vec::new();
-        assert!(!queue_activation("", &mut queue));
-        assert!(!queue_activation("   ", &mut queue));
-        assert!(queue_activation(" inbox ", &mut queue));
-        assert!(queue_activation(" item-1 ", &mut queue));
-
-        assert!(drain_if_ready(false, &mut queue).is_empty());
-        assert_eq!(queue, vec!["inbox", "item-1"]);
-
-        assert_eq!(drain_if_ready(true, &mut queue), vec!["inbox", "item-1"]);
-        assert!(drain_if_ready(true, &mut queue).is_empty());
     }
 }

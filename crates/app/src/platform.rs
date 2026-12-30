@@ -28,10 +28,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
-    MsgWaitForMultipleObjects, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, TranslateMessage,
-    UnregisterClassW, WINDOW_EX_STYLE, WM_HOTKEY, WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE,
-    WM_TIMECHANGE, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassW, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_HOTKEY, WM_QUIT,
+    WM_SETTINGCHANGE, WM_USER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -466,17 +465,6 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
-        WM_POWERBROADCAST => {
-            let code = wparam.0;
-            if code == PBT_APMRESUMEAUTOMATIC as usize || code == PBT_APMRESUMESUSPEND as usize {
-                signal_clock();
-            }
-            LRESULT(1)
-        }
-        WM_TIMECHANGE => {
-            signal_clock();
-            LRESULT(0)
-        }
         WM_RESUME_ACTIVATOR => {
             crate::toast::resume_activator();
             LRESULT(0)
@@ -546,10 +534,6 @@ fn signal_hotkey(id: i32) {
 
 fn signal_second_instance() {
     let _ = slint::invoke_from_event_loop(crate::host::on_second_instance);
-}
-
-fn signal_clock() {
-    let _ = slint::invoke_from_event_loop(crate::remind::on_external);
 }
 
 fn signal_theme() {
