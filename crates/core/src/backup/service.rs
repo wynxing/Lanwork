@@ -6,11 +6,151 @@
 use std::path::{Path, PathBuf};
 
 use super::error::BackupError;
-use super::package::{self, PackageOverview, PackagePreview};
+use super::legacy_todos::{self, LegacyAudit};
+use super::package::{self, Kind, PackageOverview, PackagePreview};
 use super::tools;
 use super::zipstore::{self, StoredFile};
 use crate::capture::CivilDate;
 use crate::storage::{self, BootHooks, EntityChanged, EntityKind, ImportPending, Store};
+
+/// 退役后恢复路径对本地历史待办与 `todo-float.json` 的处理结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyTodoRestoreDisposition {
+    /// 本机与包内均无历史待办与悬浮窗文件。
+    NoneInEither,
+    /// 本机无历史待办与悬浮窗文件，已从包内原样恢复。
+    RestoredFromPackage,
+    /// 本机已有历史待办或悬浮窗（或隔离文件），包内无待办/悬浮窗，已原样保留本机历史。
+    PreservedLocal,
+    /// 本机已有历史待办或悬浮窗（或隔离文件），包内含冲突或包内独有的历史待办/悬浮窗，
+    /// 已全部保留本机原文件且未混入包内文件；可通过 `export_legacy_todos_from_package` 直接从包内提取。
+    PreservedLocalWithConflicts,
+}
+
+/// 包内历史文件未被写入本机时的具体原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyConflictKind {
+    /// 本机与包内同名文件字节不同，已保留本机文件，未覆盖。
+    DifferentContent,
+    /// 本机已有历史待办或悬浮窗（或隔离文件），包内独有文件未混入本机目录。
+    PackageOnlyNotApplied,
+}
+
+/// 一份发生冲突或未混入的包内历史文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyFileConflict {
+    pub file: String,
+    pub kind: LegacyConflictKind,
+}
+
+/// 退役后导入/恢复路径的历史待办、悬浮窗与收纳关联报告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyTodoRestoreReport {
+    pub disposition: LegacyTodoRestoreDisposition,
+    pub local_todo_items: usize,
+    pub package_todo_items: usize,
+    pub restored_files: Vec<String>,
+    pub preserved_local_files: Vec<String>,
+    pub unchanged_files: Vec<String>,
+    pub conflicts: Vec<LegacyFileConflict>,
+    pub package_has_extractable_todos: bool,
+    pub pre_import_shelves_with_todo_links: usize,
+    pub pre_import_shelf_links_changed: bool,
+    pub pre_import_shelf_links_changed_files: Vec<String>,
+    pub orphaned_imported_shelf_todo_links: usize,
+    /// 导入收纳中指向「本机同 ID 但内容不同、或包内未定义/来源不确定」的待办关联数量。
+    pub uncertain_imported_shelf_todo_links: usize,
+    /// 含有上述不确定或不一致待办关联的导入收纳文件相对路径。
+    pub uncertain_imported_shelf_todo_link_files: Vec<String>,
+    pub local_pending_purge_queue_count: usize,
+    pub quarantined_files: Vec<String>,
+    /// 没有既有 `*.corrupt-*` 隔离文件时为真。损坏或不可读的历史文件会在写入前直接报错。
+    pub complete: bool,
+}
+
+/// 退役后恢复路径的只读预览结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySafeImportPreview {
+    pub preview: PackagePreview,
+    pub legacy: LegacyTodoRestoreReport,
+}
+
+/// 退役后恢复路径的执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacySafeImportOutcome {
+    pub overview: PackageOverview,
+    /// 导入前生成的精确原始字节回滚包路径（`backups/import-<now_ms>.zip`）。
+    pub rollback_backup: PathBuf,
+    pub legacy: LegacyTodoRestoreReport,
+}
+
+/// 供界面或调用方直接展示的历史待办恢复策略摘要。
+#[must_use]
+pub fn restore_report_text(report: &LegacyTodoRestoreReport) -> String {
+    let base = match report.disposition {
+        LegacyTodoRestoreDisposition::NoneInEither => "无历史待办或悬浮窗".to_owned(),
+        LegacyTodoRestoreDisposition::RestoredFromPackage => {
+            format!("已从备份恢复 {} 份历史文件", report.restored_files.len())
+        }
+        LegacyTodoRestoreDisposition::PreservedLocal => {
+            format!(
+                "已保留本机 {} 份历史文件",
+                report.preserved_local_files.len()
+            )
+        }
+        LegacyTodoRestoreDisposition::PreservedLocalWithConflicts => {
+            if report.package_has_extractable_todos {
+                format!(
+                    "已保留本机 {} 份历史文件，{} 份冲突或未混入，可直接从备份 ZIP 提取历史待办",
+                    report.preserved_local_files.len(),
+                    report.conflicts.len()
+                )
+            } else {
+                format!(
+                    "已保留本机 {} 份历史文件，{} 份悬浮窗文件冲突或未混入（包内不含可提取的历史待办 JSON）",
+                    report.preserved_local_files.len(),
+                    report.conflicts.len()
+                )
+            }
+        }
+    };
+    let mut parts = vec![base];
+    if report.pre_import_shelf_links_changed {
+        parts.push(format!(
+            "{} 个旧收纳分组的待办关联已由备份覆盖，可从导入前回滚包取回",
+            report.pre_import_shelf_links_changed_files.len()
+        ));
+    }
+    if report.orphaned_imported_shelf_todo_links > 0 {
+        parts.push(format!(
+            "导入收纳含 {} 条未匹配本机历史待办的关联",
+            report.orphaned_imported_shelf_todo_links
+        ));
+    }
+    if report.uncertain_imported_shelf_todo_links > 0 {
+        parts.push(format!(
+            "导入收纳含 {} 条与本机同 ID 内容不同或来源不确定的待办关联，请对照原包核对",
+            report.uncertain_imported_shelf_todo_links
+        ));
+    }
+    if !report.quarantined_files.is_empty() {
+        parts.push(format!(
+            "存在 {} 份已隔离历史文件，未读取或删除",
+            report.quarantined_files.len()
+        ));
+    }
+    parts.join("；")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    /// `exact` 为真时按包内字节写回，供导入失败后的 `import-` 备份使用。不清除密钥。
+    ExactRollback,
+    /// 现有 `BackupCommands::import` 语义：全量替换。
+    ReplaceAll,
+    /// 待办退役后可选用的保护路径：本机为空时恢复包内待办/悬浮窗，非空时在写入和删除两个分支均跳过。
+    PreserveLegacyTodos { restore_package_legacy: bool },
+}
 
 /// 同一天再次自动备份时的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,14 +272,75 @@ impl BackupService {
     pub fn import(&self, package: &Path, now_ms: i64) -> Result<PackageOverview, BackupError> {
         let files = read_zip(package)?;
         let overview = package::inspect_files(&files)?;
-        let events = self
+        let (events, _) = self
             .store
-            .with_write_lock(|| self.import_holding(&files, now_ms))?;
+            .with_write_lock(|| self.import_holding(&files, now_ms, ApplyMode::ReplaceAll))?;
         self.store.reload_memories()?;
         for event in events {
             self.store.publish_change(event);
         }
         Ok(overview)
+    }
+
+    /// 退役后导入/恢复路径的只读预览：检查包内容以及本地历史待办、悬浮窗与收纳关联的处理结果，不写盘。
+    pub fn inspect_preserving_legacy_todos(
+        &self,
+        package: &Path,
+    ) -> Result<LegacySafeImportPreview, BackupError> {
+        let files = read_zip(package)?;
+        let overview = package::inspect_files(&files)?;
+        let pkg_audit = legacy_todos::audit_package_legacy(&files);
+        pkg_audit.ensure_valid(true)?;
+        let local_audit = self.store.with_write_lock(|| {
+            Ok::<_, BackupError>(legacy_todos::audit_local_legacy(&self.store))
+        })?;
+        local_audit.ensure_valid(false)?;
+        let (legacy, _) = plan_legacy_restore(&local_audit, &pkg_audit);
+        Ok(LegacySafeImportPreview {
+            preview: PackagePreview {
+                overview,
+                tools: tools::preview_copies(&files),
+            },
+            legacy,
+        })
+    }
+
+    /// 退役后可选用的导入/恢复路径（与 [`Self::import`] 共用写入与回滚实现）。
+    ///
+    /// - 本机无历史待办与 `todo-float.json`（及对应隔离文件）时，原样恢复包内历史待办与悬浮窗。
+    /// - 本机已有历史待办、悬浮窗或隔离文件时，写入与删除两个分支均跳过 `todos/*.json` 与
+    ///   `todo-float.json`，保留本机原文件，并在结果中明确列出冲突/未混入文件。
+    /// - 便签与收纳仍按确认范围恢复，导入前的原始 `todos/`、`todo-float.json`、`shelves/` 均
+    ///   原字节保存在返回的 `rollback_backup` 中；不会自动把旧收纳关联错绑到新收纳上。
+    /// - 损坏或不可读的历史文件会在写盘与创建 `import.pending` 前直接返回错误，不跳过、不报完整。
+    pub fn import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+        now_ms: i64,
+    ) -> Result<LegacySafeImportOutcome, BackupError> {
+        let files = read_zip(package)?;
+        let overview = package::inspect_files(&files)?;
+        let pkg_audit = legacy_todos::audit_package_legacy(&files);
+        pkg_audit.ensure_valid(true)?;
+        let (events, rollback_backup, legacy) = self.store.with_write_lock(|| {
+            let local_audit = legacy_todos::audit_local_legacy(&self.store);
+            local_audit.ensure_valid(false)?;
+            let (legacy, restore_package_legacy) = plan_legacy_restore(&local_audit, &pkg_audit);
+            let mode = ApplyMode::PreserveLegacyTodos {
+                restore_package_legacy,
+            };
+            let (events, rollback_backup) = self.import_holding(&files, now_ms, mode)?;
+            Ok::<_, BackupError>((events, rollback_backup, legacy))
+        })?;
+        self.store.reload_memories()?;
+        for event in events {
+            self.store.publish_change(event);
+        }
+        Ok(LegacySafeImportOutcome {
+            overview,
+            rollback_backup,
+            legacy,
+        })
     }
 
     /// 启动时若有 `import.pending`，用其中的备份恢复并删掉该文件。
@@ -160,10 +361,29 @@ impl BackupService {
     }
 
     /// 导入失败时用来写回的原字节。不走 [`package::collect`] 的再校验。
-    fn write_raw_named(&self, file_name: &str, now_ms: i64) -> Result<PathBuf, BackupError> {
+    /// 使用非覆盖原子发布；若 `import-{now_ms}.zip` 已存在，自动选用 `-1`、`-2` ... 后缀，
+    /// 避免覆盖既有回滚包或用户正在导入的同名源包。
+    fn write_raw_named(&self, stem: &str, now_ms: i64) -> Result<PathBuf, BackupError> {
         let files = package::collect_raw(&self.store)?;
         let (files, _) = package::with_manifest(files, now_ms)?;
-        self.write_package(file_name, &files)
+        let bytes = zipstore::write_stored(&files)?;
+        let dir = self.store.backups_dir();
+        storage::fs_create_dir_all(&dir).map_err(|_| BackupError::io("无法创建目录", &dir))?;
+        const MAX_ATTEMPTS: usize = 1000;
+        for attempt in 0..MAX_ATTEMPTS {
+            let file_name = if attempt == 0 {
+                format!("{stem}.zip")
+            } else {
+                format!("{stem}-{attempt}.zip")
+            };
+            let path = dir.join(&file_name);
+            match storage::atomic_write_new(&path, &bytes) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(BackupError::io("无法写入", &path)),
+            }
+        }
+        Err(BackupError::Rejected("无法创建不重名的导入前回滚包"))
     }
 
     fn write_package(&self, file_name: &str, files: &[StoredFile]) -> Result<PathBuf, BackupError> {
@@ -176,10 +396,11 @@ impl BackupService {
         &self,
         files: &[StoredFile],
         now_ms: i64,
-    ) -> Result<Vec<EntityChanged>, BackupError> {
-        let backup = self.write_raw_named(&format!("import-{now_ms}.zip"), now_ms)?;
+        mode: ApplyMode,
+    ) -> Result<(Vec<EntityChanged>, PathBuf), BackupError> {
+        let backup = self.write_raw_named(&format!("import-{now_ms}"), now_ms)?;
         self.store.write_import_pending_holding_lock(&backup)?;
-        let events = match apply(&self.store, files, false) {
+        let events = match apply(&self.store, files, mode) {
             Ok(events) => events,
             Err(err) => {
                 restore_backup(&self.store, &backup)?;
@@ -188,7 +409,7 @@ impl BackupService {
             }
         };
         self.store.clear_import_pending_holding_lock()?;
-        Ok(events)
+        Ok((events, backup))
     }
 
     fn prune(&self) -> Result<(), BackupError> {
@@ -245,23 +466,140 @@ pub(crate) fn recover_import(store: &Store, pending: &ImportPending) -> Result<(
     })
 }
 
+fn plan_legacy_restore(local: &LegacyAudit, pkg: &LegacyAudit) -> (LegacyTodoRestoreReport, bool) {
+    let local_has = local.has_legacy_files();
+    let pkg_has_legacy = !pkg.files.is_empty();
+    let pkg_has_todos = pkg.files.keys().any(|name| name.starts_with("todos/"));
+    let restore_package_legacy = !local_has;
+
+    let mut restored_files = Vec::new();
+    let mut preserved_local_files = Vec::new();
+    let mut unchanged_files = Vec::new();
+    let mut conflicts = Vec::new();
+
+    if restore_package_legacy {
+        restored_files.extend(pkg.files.keys().cloned());
+    } else {
+        preserved_local_files.extend(local.files.keys().cloned());
+        for (name, pkg_bytes) in &pkg.files {
+            match local.files.get(name) {
+                Some(local_bytes) if local_bytes == pkg_bytes => {
+                    unchanged_files.push(name.clone());
+                }
+                Some(_) => {
+                    conflicts.push(LegacyFileConflict {
+                        file: name.clone(),
+                        kind: LegacyConflictKind::DifferentContent,
+                    });
+                }
+                None => {
+                    conflicts.push(LegacyFileConflict {
+                        file: name.clone(),
+                        kind: LegacyConflictKind::PackageOnlyNotApplied,
+                    });
+                }
+            }
+        }
+    }
+
+    let disposition = match (local_has, pkg_has_legacy, conflicts.is_empty()) {
+        (false, false, _) => LegacyTodoRestoreDisposition::NoneInEither,
+        (false, true, _) => LegacyTodoRestoreDisposition::RestoredFromPackage,
+        (true, _, true) => LegacyTodoRestoreDisposition::PreservedLocal,
+        (true, _, false) => LegacyTodoRestoreDisposition::PreservedLocalWithConflicts,
+    };
+
+    let mut pre_import_shelf_links_changed_files = Vec::new();
+    for (file, local_link) in &local.shelf_links {
+        match pkg.shelf_links.get(file) {
+            Some(pkg_link)
+                if pkg_link.todo_ids == local_link.todo_ids
+                    && pkg_link.legacy_todo_id == local_link.legacy_todo_id => {}
+            _ => pre_import_shelf_links_changed_files.push(file.clone()),
+        }
+    }
+    pre_import_shelf_links_changed_files.sort();
+    let pre_import_shelf_links_changed = !pre_import_shelf_links_changed_files.is_empty();
+
+    let effective_todo_ids = if restore_package_legacy {
+        &pkg.todo_ids
+    } else {
+        &local.todo_ids
+    };
+    let local_has_quarantined_todos = local
+        .quarantined_files
+        .iter()
+        .any(|name| name.starts_with("todos/"));
+    let mut orphaned_imported_shelf_todo_links = 0usize;
+    let mut uncertain_imported_shelf_todo_links = 0usize;
+    let mut uncertain_files = std::collections::BTreeSet::new();
+    for (shelf_file, pkg_link) in &pkg.shelf_links {
+        for todo_id in &pkg_link.todo_ids {
+            if !effective_todo_ids.contains(todo_id) {
+                orphaned_imported_shelf_todo_links += 1;
+            } else if !restore_package_legacy {
+                let matches_pkg_item = matches!(
+                    (pkg.items_by_id.get(todo_id), local.items_by_id.get(todo_id)),
+                    (Some(pkg_items), Some(local_items)) if pkg_items == local_items
+                );
+                if !matches_pkg_item || local_has_quarantined_todos {
+                    uncertain_imported_shelf_todo_links += 1;
+                    uncertain_files.insert(shelf_file.clone());
+                }
+            }
+        }
+    }
+
+    let report = LegacyTodoRestoreReport {
+        disposition,
+        local_todo_items: local.item_count,
+        package_todo_items: pkg.item_count,
+        restored_files,
+        preserved_local_files,
+        unchanged_files,
+        conflicts,
+        package_has_extractable_todos: pkg_has_todos,
+        pre_import_shelves_with_todo_links: local.shelf_links.len(),
+        pre_import_shelf_links_changed,
+        pre_import_shelf_links_changed_files,
+        orphaned_imported_shelf_todo_links,
+        uncertain_imported_shelf_todo_links,
+        uncertain_imported_shelf_todo_link_files: uncertain_files.into_iter().collect(),
+        local_pending_purge_queue_count: local.pending_purge_queue_count,
+        complete: local.quarantined_files.is_empty(),
+        quarantined_files: local.quarantined_files.clone(),
+    };
+    (report, restore_package_legacy)
+}
+
 fn restore_backup(store: &Store, path: &Path) -> Result<(), BackupError> {
     if !storage::fs_exists(path) {
         return Err(BackupError::Rejected("备份文件不存在"));
     }
     let files = read_zip(path)?;
     package::inspect_files(&files)?;
-    apply(store, &files, true)?;
+    apply(store, &files, ApplyMode::ExactRollback)?;
     Ok(())
 }
 
-/// `exact` 为真时按包内字节写回，供导入失败后的 `import-` 备份使用。不清除密钥。
-/// 为假时整理侧车，并按导入规则重写工具副本。校验失败的工具留下本机副本和侧车。
+/// 按 `mode` 写入和清理数据文件。
+///
+/// - `ExactRollback`：按包内字节写回，供导入失败后的 `import-` 备份使用，不清除密钥。
+/// - `ReplaceAll`：现有整库替换语义。
+/// - `PreserveLegacyTodos`：当 `restore_package_legacy` 为假时，写入和删除两个分支均跳过
+///   `todos/*.json` 与 `todo-float.json`。
 fn apply(
     store: &Store,
     files: &[StoredFile],
-    exact: bool,
+    mode: ApplyMode,
 ) -> Result<Vec<EntityChanged>, BackupError> {
+    let exact = matches!(mode, ApplyMode::ExactRollback);
+    let skip_legacy_todos = matches!(
+        mode,
+        ApplyMode::PreserveLegacyTodos {
+            restore_package_legacy: false
+        }
+    );
     let mut keep = std::collections::BTreeSet::new();
     let mut events = Vec::new();
     let mut copies: std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>> =
@@ -279,6 +617,9 @@ fn apply(
             continue;
         }
         let kind = package::classify(&file.name)?;
+        if skip_legacy_todos && matches!(kind, Kind::Todo | Kind::TodoFloat) {
+            continue;
+        }
         if !exact && tools::is_sidecar(kind) {
             sidecars.push(file);
             continue;
@@ -323,6 +664,10 @@ fn apply(
     }
     for (name, path) in package::list_data_files(store)? {
         if keep.contains(&name) || package::preserve_local_search_usage(&name, &path) {
+            continue;
+        }
+        if skip_legacy_todos && matches!(package::classify(&name), Ok(Kind::Todo | Kind::TodoFloat))
+        {
             continue;
         }
         storage::fs_remove_file(&path).map_err(|_| BackupError::io("无法删除", &path))?;
@@ -933,7 +1278,7 @@ text = "没有数据"
         )
         .unwrap();
         let (files, _) = super::super::package::with_manifest(raw, 1).unwrap();
-        super::apply(&store, &files, true).unwrap();
+        super::apply(&store, &files, ApplyMode::ExactRollback).unwrap();
         assert_eq!(
             std::fs::read(tool.join("helper.lua")).unwrap(),
             b"helper-secret-marker"
@@ -955,7 +1300,7 @@ text = "没有数据"
                 .contains("old-note")
         );
         let capture = tools::SecretCapture::begin();
-        super::apply(&store, &files, true).unwrap();
+        super::apply(&store, &files, ApplyMode::ExactRollback).unwrap();
         assert!(
             capture.ids().is_empty(),
             "原样写回不清除密钥：{:?}",

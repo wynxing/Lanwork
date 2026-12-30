@@ -2308,3 +2308,85 @@ end
     let debug = format!("{:?}", transport.log.lock().unwrap()[0]);
     assert!(!debug.contains(&token), "{debug}");
 }
+
+#[test]
+fn extension_notification_sends_immediately_without_todo_services() {
+    let dir = Scratch::new("notify-plain");
+    write_tool(
+        &dir,
+        &tool("example.notify", "\"notify\"", "", &text_widgets(&["out"])),
+        r#"
+function on_load()
+  notify.send("扩展通知", "不带待办 launch")
+end
+"#,
+    );
+    let session = open_at(&dir, Options::default()).unwrap();
+    session.on_load();
+    assert!(session.deferred().is_empty());
+    let popped = session.take_popped();
+    assert_eq!(popped.len(), 1);
+    assert_eq!(popped[0].title, "扩展通知");
+    assert_eq!(popped[0].body, "不带待办 launch");
+    assert!(session.take_popped().is_empty());
+}
+
+#[test]
+fn extension_notifications_queue_during_quiet_hours_and_flush_once() {
+    let dir = Scratch::new("notify-quiet");
+    write_tool(
+        &dir,
+        &tool(
+            "example.notify-quiet",
+            "\"notify\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        r#"
+function on_load()
+  notify.send("安静一", "第一条")
+  notify.send("安静二", "第二条")
+end
+
+function on_click(id)
+  if id == "after" then
+    notify.send("恢复后", "第三条")
+  elseif id == "again" then
+    notify.send("再次安静", "第四条")
+  end
+end
+"#,
+    );
+    let mut options = Options::default();
+    options.quiet = true;
+    let session = open_at(&dir, options).unwrap();
+    session.on_load();
+    assert!(session.take_popped().is_empty());
+    assert_eq!(session.deferred().len(), 2);
+
+    // 退出安静时段：排队消息一次补发并清空，后续消息立即弹出。
+    session.set_quiet(false);
+    let flushed = session.take_deferred();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(flushed[0].title, "安静一");
+    assert_eq!(flushed[0].body, "第一条");
+    assert_eq!(flushed[1].title, "安静二");
+    assert_eq!(flushed[1].body, "第二条");
+    assert!(session.take_deferred().is_empty());
+
+    session.click("after");
+    assert!(session.deferred().is_empty());
+    let popped = session.take_popped();
+    assert_eq!(popped.len(), 1);
+    assert_eq!(popped[0].title, "恢复后");
+    assert_eq!(popped[0].body, "第三条");
+
+    // 再次进入安静时段：新消息重新排队，不立刻弹出。
+    session.set_quiet(true);
+    session.click("again");
+    assert!(session.take_popped().is_empty());
+    let requeued = session.deferred();
+    assert_eq!(requeued.len(), 1);
+    assert_eq!(requeued[0].title, "再次安静");
+    assert_eq!(requeued[0].body, "第四条");
+}
