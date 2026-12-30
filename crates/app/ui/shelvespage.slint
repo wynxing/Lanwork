@@ -93,7 +93,10 @@ export global ShelvesPageData {
     in-out property <length> list-h;
     in-out property <length> bar-y;
     in-out property <length> bar-h;
+    in-out property <length> new-x;
     in-out property <length> new-y;
+    in-out property <length> new-w;
+    in-out property <length> new-h;
     in-out property <length> delete-x;
     in-out property <length> delete-y;
     in-out property <length> delete-w;
@@ -107,8 +110,12 @@ export global ShelvesPageData {
     in-out property <length> refs-y;
     in-out property <length> refs-w;
     in-out property <length> refs-h;
+    in-out property <length> refs-content-h;
+    in-out property <length> refs-content-y;
     in-out property <length> page-x;
     in-out property <length> page-y;
+    in-out property <length> page-w;
+    in-out property <length> page-h;
     in-out property <length> more-x;
     in-out property <length> more-y;
     in-out property <length> more-w;
@@ -120,7 +127,26 @@ export global ShelvesPageData {
     in-out property <length> open-y;
     in-out property <length> open-w;
     in-out property <length> open-h;
+    in-out property <length> open-folder-x;
+    in-out property <length> open-folder-y;
+    in-out property <length> open-folder-w;
+    in-out property <length> open-folder-h;
+    in-out property <length> remove-ref-x;
+    in-out property <length> remove-ref-y;
+    in-out property <length> remove-ref-w;
+    in-out property <length> remove-ref-h;
+    in-out property <length> ref-bar-x;
+    in-out property <length> ref-bar-y;
+    in-out property <length> ref-bar-w;
     in-out property <length> ref-bar-h;
+    in-out property <length> confirm-delete-x;
+    in-out property <length> confirm-delete-y;
+    in-out property <length> confirm-delete-w;
+    in-out property <length> confirm-delete-h;
+    in-out property <length> group-menu-draw-x;
+    in-out property <length> group-menu-draw-y;
+    in-out property <length> group-menu-draw-w;
+    in-out property <length> group-menu-draw-h;
     in-out property <string> count-label;
     in-out property <int> geometry-refresh;
     // 分组「⋯」和重命名。面板、侧栏和这一页共用下面的 dismiss-layer。
@@ -193,7 +219,7 @@ export component RefsList inherits Rectangle {
     property <int> row-count: Math.ceil(grid.height / stride-y) + 1;
     property <int> first-index: first-row * cols;
     property <int> visible-slots: row-count * cols;
-    property <length> tile-geom: tile-w + tile-h + cols * 1px + self.width + self.height;
+    property <length> tile-geom: tile-w + tile-h + cols * 1px + self.width + self.height + grid.content-height + grid.content-y + ShelvesPageData.geometry-refresh * 1px;
 
     changed first-index => {
         ShelvesPageData.first-visible = first-index;
@@ -207,6 +233,8 @@ export component RefsList inherits Rectangle {
         ShelvesPageData.tile-w = tile-w;
         ShelvesPageData.tile-h = tile-h;
         ShelvesPageData.tile-cols = cols;
+        ShelvesPageData.refs-content-h = grid.content-height;
+        ShelvesPageData.refs-content-y = grid.content-y;
     }
     init => {
         ShelvesPageData.first-visible = first-index;
@@ -214,6 +242,8 @@ export component RefsList inherits Rectangle {
         ShelvesPageData.tile-w = tile-w;
         ShelvesPageData.tile-h = tile-h;
         ShelvesPageData.tile-cols = cols;
+        ShelvesPageData.refs-content-h = grid.content-height;
+        ShelvesPageData.refs-content-y = grid.content-y;
         ShelvesPageData.visible-changed(first-index, visible-slots);
     }
 
@@ -382,9 +412,13 @@ export component ShelvesPage inherits Rectangle {
     property <length> menu-draw-y: ShelvesPageData.menu-y + menu-block + 8px > self.height && ShelvesPageData.menu-y > menu-block ? max(8px, ShelvesPageData.menu-y - menu-block) : min(ShelvesPageData.menu-y, max(8px, self.height - menu-block - 8px));
     property <int> menu-hover: -1;
     property <[int]> group-actions: [0, 1, 2, 3, 4];
+    property <length> group-menu-w: 168px;
+    property <length> group-menu-h: 8px + 5 * 32px;
     property <length> group-menu-x: 0px;
     property <length> group-menu-y: 0px;
-    property <length> geometry-tick: select-row.y + select-btn.y + select-btn.width + select-btn.height + list-host.y + list-host.height + action-bar.y + action-bar.height + new-group.y + delete-btn.x + delete-btn.y + delete-btn.width + delete-btn.height + group-list.y + group-list.height + group-list.content-y + ShelvesPageData.selected-group * 1px + ShelvesPageData.group-selected-count * 1px + ShelvesPageData.ref-count * 1px + ShelvesPageData.geometry-refresh * 1px + (ShelvesPageData.selecting ? 1px : 0px) + (ShelvesPageData.confirm-groups ? 1px : 0px) + (ShelvesPageData.confirm-refs ? 1px : 0px) + (ShelvesPageData.menu-open ? 1px : 0px);
+    property <length> group-menu-clamped-x: min(max(8px, root.group-menu-x), max(8px, root.width - root.group-menu-w - 8px));
+    property <length> group-menu-clamped-y: min(max(8px, root.group-menu-y), max(8px, root.height - root.group-menu-h - 8px));
+    property <length> geometry-tick: select-row.y + select-btn.y + select-btn.width + select-btn.height + list-host.y + list-host.height + action-bar.y + action-bar.height + new-group.x + new-group.y + new-group.width + new-group.height + delete-btn.x + delete-btn.y + delete-btn.width + delete-btn.height + group-list.y + group-list.height + group-list.content-y + root.width + root.height + root.group-menu-clamped-x + root.group-menu-clamped-y + ShelvesPageData.selected-group * 1px + ShelvesPageData.group-selected-count * 1px + ShelvesPageData.ref-count * 1px + ShelvesPageData.geometry-refresh * 1px + (ShelvesPageData.selecting ? 1px : 0px) + (ShelvesPageData.confirm-delete ? 1px : 0px) + (ShelvesPageData.confirm-groups ? 1px : 0px) + (ShelvesPageData.confirm-refs ? 1px : 0px) + (ShelvesPageData.menu-open ? 1px : 0px) + (ShelvesPageData.group-menu-open ? 1px : 0px);
 
     changed geometry-tick => {
         ShelvesPageData.choose-x = select-btn.absolute-position.x;
@@ -395,7 +429,10 @@ export component ShelvesPage inherits Rectangle {
         ShelvesPageData.list-h = list-host.height;
         ShelvesPageData.bar-y = action-bar.absolute-position.y;
         ShelvesPageData.bar-h = root.multi ? action-bar.height : 0px;
+        ShelvesPageData.new-x = new-group.absolute-position.x;
         ShelvesPageData.new-y = new-group.absolute-position.y;
+        ShelvesPageData.new-w = new-group.width;
+        ShelvesPageData.new-h = new-group.height;
         ShelvesPageData.delete-x = delete-btn.absolute-position.x;
         ShelvesPageData.delete-y = delete-btn.absolute-position.y;
         ShelvesPageData.delete-w = delete-btn.width;
@@ -413,6 +450,12 @@ export component ShelvesPage inherits Rectangle {
         }
         ShelvesPageData.page-x = root.absolute-position.x;
         ShelvesPageData.page-y = root.absolute-position.y;
+        ShelvesPageData.page-w = root.width;
+        ShelvesPageData.page-h = root.height;
+        ShelvesPageData.group-menu-draw-x = root.absolute-position.x + root.group-menu-clamped-x;
+        ShelvesPageData.group-menu-draw-y = root.absolute-position.y + root.group-menu-clamped-y;
+        ShelvesPageData.group-menu-draw-w = ShelvesPageData.group-menu-open ? root.group-menu-w : 0px;
+        ShelvesPageData.group-menu-draw-h = ShelvesPageData.group-menu-open ? root.group-menu-h : 0px;
         ShelvesPageData.count-label = "已选 " + ShelvesPageData.group-selected-count + " 个";
     }
 
@@ -470,7 +513,7 @@ export component ShelvesPage inherits Rectangle {
             if event.text == Key.Escape {
                 return root.apply-shelf-escape() ? accept : reject;
             }
-            if ShelvesPageData.menu-open {
+            if ShelvesPageData.composing || ShelvesPageData.menu-open || ShelvesPageData.group-menu-open || ShelvesPageData.renaming || ShelvesPageData.confirm-delete || ShelvesPageData.confirm-groups || ShelvesPageData.confirm-refs {
                 return reject;
             }
             if event.text == Key.Delete && ShelvesPageData.ref-count > 0 {
@@ -824,64 +867,85 @@ export component ShelvesPage inherits Rectangle {
                     }
                 }
 
-                if ShelvesPageData.confirm-delete: HorizontalLayout {
-                    height: 30px;
-                    spacing: 8px;
-
-                    Text {
-                        horizontal-stretch: 1;
-                        text: "删除这个分组";
-                        color: c.secondary;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    Btn {
-                        text: "确认删除";
-                        c: root.c;
-                        danger: true;
-                        clicked => {
-                            ShelvesPageData.confirm-delete = false;
-                            ShelvesPageData.delete-group();
-                        }
-                    }
-
-                    Btn {
-                        text: "取消";
-                        c: root.c;
-                        clicked => {
-                            ShelvesPageData.confirm-delete = false;
-                        }
-                    }
-                }
-
-                refs-host := Rectangle {
+                VerticalLayout {
                     vertical-stretch: 1;
-                    property <length> geom-tick: self.y + self.width + self.height + ShelvesPageData.geometry-refresh * 1px + ShelvesPageData.refs.length * 1px;
+                    spacing: 0px;
 
-                    changed geom-tick => {
-                        ShelvesPageData.refs-x = self.absolute-position.x;
-                        ShelvesPageData.refs-y = self.absolute-position.y;
-                        ShelvesPageData.refs-w = self.width;
-                        ShelvesPageData.refs-h = self.height;
+                    confirm-delete-bar := Rectangle {
+                        height: ShelvesPageData.confirm-delete ? 38px : 0px;
+                        clip: true;
+                        property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + (ShelvesPageData.confirm-delete ? 1px : 0px) + ShelvesPageData.geometry-refresh * 1px;
+                        changed geom => {
+                            ShelvesPageData.confirm-delete-x = self.absolute-position.x;
+                            ShelvesPageData.confirm-delete-y = self.absolute-position.y;
+                            ShelvesPageData.confirm-delete-w = self.width;
+                            ShelvesPageData.confirm-delete-h = ShelvesPageData.confirm-delete ? 30px : 0px;
+                        }
+
+                        HorizontalLayout {
+                            visible: ShelvesPageData.confirm-delete;
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 30px;
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "删除这个分组";
+                                color: c.secondary;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Btn {
+                                text: "确认删除";
+                                c: root.c;
+                                danger: true;
+                                clicked => {
+                                    ShelvesPageData.confirm-delete = false;
+                                    ShelvesPageData.delete-group();
+                                }
+                            }
+
+                            Btn {
+                                text: "取消";
+                                c: root.c;
+                                clicked => {
+                                    ShelvesPageData.confirm-delete = false;
+                                }
+                            }
+                        }
                     }
 
-                    if ShelvesPageData.refs.length == 0: Text {
-                        x: 4px;
-                        y: 4px;
-                        text: "没有条目";
-                        color: c.secondary;
-                        font-size: 14px;
-                    }
+                    refs-host := Rectangle {
+                        vertical-stretch: 1;
+                        property <length> geom-tick: self.y + self.width + self.height + ShelvesPageData.geometry-refresh * 1px + ShelvesPageData.refs.length * 1px;
 
-                    RefsList {
-                        width: parent.width;
-                        height: parent.height;
-                        c: root.c;
-                        manage: true;
-                        focus-requested => {
-                            page-scope.focus();
+                        changed geom-tick => {
+                            ShelvesPageData.refs-x = self.absolute-position.x;
+                            ShelvesPageData.refs-y = self.absolute-position.y;
+                            ShelvesPageData.refs-w = self.width;
+                            ShelvesPageData.refs-h = self.height;
+                        }
+
+                        if ShelvesPageData.refs.length == 0: Text {
+                            x: 4px;
+                            y: 4px;
+                            text: "没有条目";
+                            color: c.secondary;
+                            font-size: 14px;
+                        }
+
+                        RefsList {
+                            width: parent.width;
+                            height: parent.height;
+                            c: root.c;
+                            manage: true;
+                            focus-requested => {
+                                page-scope.focus();
+                            }
                         }
                     }
                 }
@@ -893,8 +957,11 @@ export component ShelvesPage inherits Rectangle {
 
                 ref-bar := Rectangle {
                     height: ShelvesPageData.ref-count > 0 ? 30px : 0px;
-                    property <length> geom: self.height + ShelvesPageData.ref-count * 1px + (ShelvesPageData.confirm-refs ? 1px : 0px);
+                    property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + ShelvesPageData.ref-count * 1px + ShelvesPageData.geometry-refresh * 1px + (ShelvesPageData.confirm-refs ? 1px : 0px);
                     changed geom => {
+                        ShelvesPageData.ref-bar-x = self.absolute-position.x;
+                        ShelvesPageData.ref-bar-y = self.absolute-position.y;
+                        ShelvesPageData.ref-bar-w = self.width;
                         ShelvesPageData.ref-bar-h = self.height;
                     }
 
@@ -933,21 +1000,47 @@ export component ShelvesPage inherits Rectangle {
                             }
                         }
 
-                        Btn {
-                            text: "打开所在目录";
-                            c: root.c;
-                            enabled: ShelvesPageData.can-open-folder;
-                            clicked => {
-                                ShelvesPageData.open-ref-folder();
+                        open-folder-hit := Rectangle {
+                            horizontal-stretch: 0;
+                            width: open-folder-btn.width;
+                            height: 30px;
+                            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + ShelvesPageData.geometry-refresh * 1px;
+                            changed geom => {
+                                ShelvesPageData.open-folder-x = self.absolute-position.x;
+                                ShelvesPageData.open-folder-y = self.absolute-position.y;
+                                ShelvesPageData.open-folder-w = self.width;
+                                ShelvesPageData.open-folder-h = self.height;
+                            }
+
+                            open-folder-btn := Btn {
+                                text: "打开所在目录";
+                                c: root.c;
+                                enabled: ShelvesPageData.can-open-folder;
+                                clicked => {
+                                    ShelvesPageData.open-ref-folder();
+                                }
                             }
                         }
 
-                        Btn {
-                            text: "移除引用";
-                            c: root.c;
-                            danger: true;
-                            clicked => {
-                                ShelvesPageData.remove-ref();
+                        remove-ref-hit := Rectangle {
+                            horizontal-stretch: 0;
+                            width: remove-ref-btn.width;
+                            height: 30px;
+                            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + ShelvesPageData.geometry-refresh * 1px;
+                            changed geom => {
+                                ShelvesPageData.remove-ref-x = self.absolute-position.x;
+                                ShelvesPageData.remove-ref-y = self.absolute-position.y;
+                                ShelvesPageData.remove-ref-w = self.width;
+                                ShelvesPageData.remove-ref-h = self.height;
+                            }
+
+                            remove-ref-btn := Btn {
+                                text: "移除引用";
+                                c: root.c;
+                                danger: true;
+                                clicked => {
+                                    ShelvesPageData.remove-ref();
+                                }
                             }
                         }
                     }
@@ -1060,10 +1153,10 @@ export component ShelvesPage inherits Rectangle {
         }
 
         if ShelvesPageData.group-menu-open: Rectangle {
-            x: root.group-menu-x;
-            y: root.group-menu-y;
-            width: 168px;
-            height: 8px + 5 * 32px;
+            x: root.group-menu-clamped-x;
+            y: root.group-menu-clamped-y;
+            width: root.group-menu-w;
+            height: root.group-menu-h;
             border-radius: 8px;
             background: c.field;
             border-width: 1px;

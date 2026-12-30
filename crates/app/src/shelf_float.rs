@@ -426,7 +426,7 @@ impl Floats {
             self.store
                 .log_warn(&format!("收纳悬浮窗初始化未排队：{err}"));
         }
-        let mut window = FloatWindow {
+        let window = FloatWindow {
             ui,
             group_id: group_id.to_owned(),
             lines: shelf_lines_with_notes(&shelf, self.notes.as_ref()),
