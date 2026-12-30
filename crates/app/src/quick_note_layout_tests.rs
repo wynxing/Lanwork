@@ -195,7 +195,7 @@ fn shelf_note_ref_open_folder_button_is_disabled_and_ignores_clicks() {
     let panel = Panel::new().expect("panel");
     let win = take_window();
     panel.set_dark(false);
-    panel.set_tab(2);
+    panel.set_tab(1);
     let data = panel.global::<ShelvesPageData>();
     data.set_groups(ModelRc::new(VecModel::from(vec![ShelfGroupRow {
         name: "资料".into(),
@@ -462,7 +462,7 @@ fn quick_note_shots() {
     let panel_win = take_window();
     panel.set_dark(true);
     panel.set_solid_color(slint::Color::from_rgb_u8(0x1c, 0x19, 0x16));
-    panel.set_tab(2);
+    panel.set_tab(1);
     let data = panel.global::<ShelvesPageData>();
     data.set_groups(ModelRc::new(VecModel::from(vec![ShelfGroupRow {
         name: "Lanwork #212".into(),

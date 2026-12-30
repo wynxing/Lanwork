@@ -34,7 +34,7 @@ fn open() -> Panel {
     window.set_size(slint::PhysicalSize::new(760, 560));
     let ui = Panel::new().expect("panel");
     ui.set_dark(false);
-    ui.set_tab(1);
+    ui.set_tab(0);
     let data = ui.global::<NotesPageData>();
     data.set_rows(ModelRc::new(VecModel::from(vec![
         row("采购", false),

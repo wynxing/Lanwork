@@ -1,4 +1,4 @@
-//! 启动顺序：先占住单实例，再打开数据目录，完成导入恢复和待办加载，加载配置，按本地日期自动备份，然后选渲染器、注册热键、创建隐藏窗口和托盘。
+//! 启动顺序：先占住单实例，再打开数据目录，完成导入恢复，加载配置，按本地日期自动备份，然后选渲染器、注册热键、创建隐藏窗口和托盘。
 //! 便签服务、收纳服务、应用索引和文件索引在存储启动之后打开；应用索引和文件索引交给搜索条的查询调度。
 //!
 //! 面板在 `panel`，设置页在 `settings_page`，搜索条在 `searchbar`，应用墙在 `appwall`，热角轮询在 `hotcorner`。
@@ -113,10 +113,8 @@ fn install_log_panic_hook(store: &Store) {
 fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> {
     QUIT_LOG.with(|cell| *cell.borrow_mut() = Some(store.clone()));
     install_log_panic_hook(store);
-    let todos = TodoCommands::open(store.clone());
     let mut hooks = BootHooks::new();
     BackupCommands::register_boot_hooks(&mut hooks);
-    todos.register_boot_hooks(&mut hooks);
     let report = store.boot(hooks).map_err(|err| err.to_string())?;
     IMPORT_RECOVERED.store(report.import_recovered, Ordering::Release);
     if import_was_recovered() {
@@ -166,7 +164,8 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
     if let Some(notes) = &notes {
         note_float::install(notes.clone(), store.clone());
     }
-    let shelves = open_shelves(store, &todos);
+    let shelves = open_shelves(store);
+    let todos = TodoCommands::open_legacy_snapshot(store.clone());
     let dispatch = notes
         .clone()
         .and_then(|notes| open_dispatch(store, &todos, notes, shelves.clone()));
@@ -204,7 +203,7 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
             store.clone(),
         );
     }
-    float_shell::install(store.clone(), todos.clone(), config.clone());
+    float_shell::install(store.clone(), config.clone());
     for line in lanwork_core::panel::recover_previous(&store.data_dir()) {
         store.log_warn(&line);
     }
@@ -218,7 +217,6 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
     float_group::install(notes.clone(), shelves.clone(), store.clone());
     panel::install(
         panel_ui.clone_strong(),
-        todos.clone(),
         notes,
         shelves,
         icons,
@@ -273,13 +271,10 @@ fn open_notes(store: &Store) -> Option<NoteCommands> {
     }
 }
 
-/// 收纳服务。打不开时写日志，收纳页显示错误；待办被永久删除时分组的关联由它自动解除。
-fn open_shelves(store: &Store, todos: &TodoCommands) -> Option<ShelfCommands> {
+/// 无法打开收纳服务时写日志，收纳页显示错误。
+fn open_shelves(store: &Store) -> Option<ShelfCommands> {
     match ShelfCommands::open(store.clone()) {
-        Ok(shelves) => {
-            shelves.watch_todo_notices(todos);
-            Some(shelves)
-        }
+        Ok(shelves) => Some(shelves),
         Err(err) => {
             store.log_error(&format!("收纳服务没有打开，收纳页不可用：{err}"));
             None
@@ -382,15 +377,7 @@ fn watch_changes(store: &Store) {
                     panel::on_shelves_changed();
                     shelf_float::on_changed();
                 });
-                continue;
             }
-            if event.kind != EntityKind::Todo {
-                continue;
-            }
-            let _ = slint::invoke_from_event_loop(|| {
-                panel::on_todos_changed();
-                float_shell::on_todos_changed();
-            });
         }
     });
 }

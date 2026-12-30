@@ -15,7 +15,6 @@ use lanwork_core::panel::{
     INVALID_PACKAGE, UNAUTHORIZED, read_tool_storage, tool_dir, tool_source, write_tool_storage,
 };
 use lanwork_core::storage::Store;
-use lanwork_core::todos::TodoCommands;
 use lanwork_toolhost::{
     ProductCredentialStore, RustlsTransport, Session, WidgetViewKind, decode_grant,
 };
@@ -45,8 +44,7 @@ thread_local! {
     static RUNNING: RefCell<HashMap<String, Running>> = RefCell::new(HashMap::new());
 }
 
-/// 保留 `_todos` 参数以兼容现有 `float_shell::install` 调用；不再持有或读取待办。
-pub(crate) fn install(store: Store, _todos: TodoCommands, config: ConfigCommands) {
+pub(crate) fn install(store: Store, config: ConfigCommands) {
     SERVICES.with(|slot| {
         *slot.borrow_mut() = Some(Services { store, config });
     });
@@ -224,9 +222,6 @@ pub(crate) fn click(id: &str, row: &str) {
     });
     arm_http(id);
 }
-
-/// 待办接口已停用：保留空实现以兼容现有 `float_shell::on_todos_changed` / `host.rs` 调用。
-pub(crate) fn on_todos_changed() {}
 
 fn tick(id: &str) {
     RUNNING.with(|slot| {

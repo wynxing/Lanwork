@@ -133,7 +133,7 @@ fn show_xml(xml: &str) -> Result<(), String> {
     notifier.Show(&toast).map_err(|err| err.to_string())
 }
 
-/// 平台线程调用。失败时调用方记日志，进程继续，只更新角标。
+/// 平台线程调用。失败时调用方记日志，进程继续运行。
 pub(crate) fn register_activator() -> Result<(), String> {
     // SAFETY: 平台线程此前没有初始化 COM。成功（含已经初始化）之后，退出时配对 CoUninitialize。
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };

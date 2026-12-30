@@ -1,11 +1,10 @@
-//! 面板的收纳页：分组列表、条目、关联待办，以及拖入和拖出。
+//! 面板的收纳页：分组列表、条目，以及拖入和拖出。
 //!
 //! 窗口在 `panel`，版式在 `ui/shelvespage.slint`，OLE 在 `shelf_dnd`，规则在 `lanwork_core::shelves`
 //! 和 `lanwork_core::panel`。这里把服务的结果排成界面要的行，并把用户的动作交给服务。
 //! 路径引用不打开、不复制、不移动、不删除原文件。网页引用只保存网址和标题，不关闭或移动浏览器标签。
 //! 网站图标在保存之后后台获取，失败时图标位留空，不挡住保存和打开。
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -16,10 +15,10 @@ use lanwork_core::notes::NoteCommands;
 use lanwork_core::panel::{
     GroupPick, GroupRow, GroupSelect, ItemMods, ItemSelect, ListViewport, NoteRefStatus,
     PanelTarget, ShelfItemId, ShelfLine, clear_group_checks, clear_items, click_item, context_item,
-    drag_items, enter_group_select, first_group_for_todo, group_mods, group_row_height, group_rows,
-    group_select_after_delete, hit_row, is_double_click, item_mods, left_window, linked_todo_ids,
-    outside_window, pick_group_row, pick_selection, release_moves, reordered_group_ids,
-    retain_group_select, retain_items, select_all_groups, select_all_items, shelf_lines_with_notes,
+    drag_items, enter_group_select, group_mods, group_row_height, group_rows,
+    group_select_after_delete, hit_row, is_double_click, item_mods, left_window, outside_window,
+    pick_group_row, pick_selection, release_moves, reordered_group_ids, retain_group_select,
+    retain_items, select_all_groups, select_all_items, shelf_lines_with_notes,
 };
 use lanwork_core::shelves::{IncomingRef, IncomingWeb, Shelf, ShelfCommands};
 use lanwork_core::storage::Store;
@@ -135,21 +134,6 @@ impl ShelvesPage {
     /// 拖出的模态循环正在进行。面板此时不因失焦收起。
     pub(crate) fn is_dragging(&self) -> bool {
         self.dragging
-    }
-
-    /// 被至少一个分组关联的待办，待办页据此显示标记。服务没有打开时为空。
-    pub(crate) fn linked_todos(&self) -> HashSet<String> {
-        self.shelves
-            .as_ref()
-            .and_then(|shelves| shelves.list().ok())
-            .map(|list| linked_todo_ids(&list))
-            .unwrap_or_default()
-    }
-
-    /// 关联了这条待办的分组里排在最前的一个。
-    pub(crate) fn group_for_todo(&self, todo_id: &str) -> Option<String> {
-        let list = self.shelves.as_ref()?.list().ok()?;
-        first_group_for_todo(&list, todo_id).map(str::to_owned)
     }
 
     /// 切到收纳标签，或面板在收纳标签上显示时调用。

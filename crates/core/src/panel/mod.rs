@@ -124,11 +124,10 @@ pub const PANEL_HEIGHT: u32 = 560;
 /// 面板与工作区边缘至少留出的逻辑像素。
 pub const PANEL_MARGIN: u32 = 24;
 
-/// 面板的五个标签，顺序固定。
+/// 面板的四个标签，顺序固定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanelTab {
     #[default]
-    Todo,
     Notes,
     Shelves,
     Apps,
@@ -136,18 +135,11 @@ pub enum PanelTab {
 }
 
 impl PanelTab {
-    pub const ALL: [Self; 5] = [
-        Self::Todo,
-        Self::Notes,
-        Self::Shelves,
-        Self::Apps,
-        Self::Settings,
-    ];
+    pub const ALL: [Self; 4] = [Self::Notes, Self::Shelves, Self::Apps, Self::Settings];
 
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
-            Self::Todo => "待办",
             Self::Notes => "便签",
             Self::Shelves => "收纳",
             Self::Apps => "应用",
@@ -199,12 +191,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tabs_are_in_the_fixed_order_with_todo_as_default() {
+    fn tabs_are_in_the_fixed_order_with_notes_as_default() {
         assert_eq!(
             PanelTab::ALL.map(PanelTab::title),
-            ["待办", "便签", "收纳", "应用", "设置"]
+            ["便签", "收纳", "应用", "设置"]
         );
-        assert_eq!(PanelTab::default(), PanelTab::Todo);
+        assert_eq!(PanelTab::default(), PanelTab::Notes);
         assert!(PanelTab::ALL.iter().all(|tab| tab.title() != "扩展"));
         for (index, tab) in PanelTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), index);
@@ -214,7 +206,7 @@ mod tests {
             );
         }
         assert_eq!(PanelTab::from_index(-1), None);
-        assert_eq!(PanelTab::from_index(5), None);
+        assert_eq!(PanelTab::from_index(4), None);
     }
 
     #[test]

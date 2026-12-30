@@ -32,7 +32,6 @@ use lanwork_core::panel::{
 };
 use lanwork_core::shell::{EndReason, HotkeyRecording, HotkeyRole, Recorded};
 use lanwork_core::storage::{ENV_DATA_DIR, Store};
-use lanwork_core::todos::{DEFAULT_DEFER_DAYS, MAX_DEFER_DAYS, MIN_DEFER_DAYS};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::keycap;
@@ -180,7 +179,7 @@ impl SettingsPage {
             safe_import: RefCell::new(SafeImportState::default()),
             backup_paths: RefCell::new(Vec::new()),
             held_windows: RefCell::new(Vec::new()),
-            external: external.clone(),
+            external,
             external_name: RefCell::new(String::new()),
             shown_token: RefCell::new(None),
             external_name_reset: Cell::new(0),
@@ -237,17 +236,11 @@ impl SettingsPage {
         self.recording.hotkey_error()
     }
 
-    /// 处理模式「稍后」的天数。读内存里的 `processSnoozeDays`，与设置页「稍后」写入的是同一字段。
-    /// 文件没写这个字段时是 3。超出 1 至 30 时也用 3。
-    pub(crate) fn process_snooze_days(&self) -> u32 {
-        let days = self.commands.current().process_snooze_days;
-        if (MIN_DEFER_DAYS..=MAX_DEFER_DAYS).contains(&days) {
-            days
-        } else {
-            DEFAULT_DEFER_DAYS
-        }
+    /// 兼容旧版待办定位请求，打开可导出记录的数据页。
+    pub(crate) fn open_history(&mut self, ui: &Panel) {
+        ui.global::<SettingsPageData>().set_section(2);
+        self.choose_section(ui, 2);
     }
-
     /// 「录入中」状态的唯一出口，见 [`HotkeyRecording::end`]。没在录入时什么也不做。
     ///
     /// 先让平台线程把卸掉的热键按配置注册回去（逐条，一条失败不影响其余），再保存录到的组合。

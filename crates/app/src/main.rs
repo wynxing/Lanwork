@@ -31,8 +31,6 @@ mod shelves_layout_tests;
 #[cfg(test)]
 mod tab_rail_tests;
 #[cfg(test)]
-mod triage_layout_tests;
-#[cfg(test)]
 mod wall_entry_tests;
 
 #[cfg(any(windows, test))]

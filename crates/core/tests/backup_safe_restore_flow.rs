@@ -367,3 +367,82 @@ fn conflicts_shelf_links_and_quarantine_surface_before_and_after_confirm() {
     );
     assert!(!local.data_dir().join("todos/pkg-only.json").exists());
 }
+
+#[test]
+fn panel_upgrade_keeps_expired_trash_and_links_on_import_reload_and_reboot() {
+    use lanwork_core::{shelves::ShelfCommands, storage::BootHooks, todos::TodoCommands};
+    let temp = TempDir::new("no-purge");
+    let src = open_store(&temp.0, "source");
+    let legacy = todo_list_json("inbox", "旧收件箱", "t-1", "历史条目").replace("null", "1");
+    let links = shelf_json("s1", "资料", &["t-1"]);
+    write_json(&src.data_dir().join("todos/inbox.json"), &legacy);
+    write_json(&src.data_dir().join("shelves/s1.json"), &links);
+    let zip = temp.0.join("old.zip");
+    BackupCommands::open(src).export(&zip, 1000).unwrap();
+    for first in [true, false] {
+        let store = open_store(&temp.0, "live");
+        let mut hooks = BootHooks::new();
+        BackupCommands::register_boot_hooks(&mut hooks);
+        store.boot(hooks).unwrap();
+        let _shelves = ShelfCommands::open(store.clone()).unwrap();
+        let snapshot = TodoCommands::open_legacy_snapshot(store.clone());
+        let backup = BackupCommands::open(store.clone());
+        let dir = store.data_dir();
+        if first {
+            assert!(snapshot.lists().unwrap().is_empty());
+            assert!(!dir.join("todos/inbox.json").exists());
+            let conf = backup.prepare_import_preserving_legacy_todos(&zip).unwrap();
+            let out = backup
+                .confirm_import_preserving_legacy_todos(&zip, &conf, 5000)
+                .unwrap();
+            assert_eq!(
+                out.legacy.disposition,
+                LegacyTodoRestoreDisposition::RestoredFromPackage
+            );
+        }
+        assert_eq!(snapshot.lists().unwrap()[0].items[0].deleted_at, Some(1));
+        let counts = backup.inspect_legacy_todos().unwrap();
+        assert_eq!(
+            (counts.items, counts.trashed_items, counts.shelf_links),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("todos/inbox.json")).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shelves/s1.json")).unwrap(),
+            links
+        );
+        assert!(!dir.join("todo-purge-pending.json").exists());
+        assert!(!dir.join("import.pending").exists());
+    }
+}
+
+#[test]
+fn legacy_snapshot_never_quarantines_unreadable_or_future_lists() {
+    use lanwork_core::{storage::BootHooks, todos::TodoCommands};
+    let temp = TempDir::new("passive");
+    let store = open_store(&temp.0, "data");
+    let dir = store.data_dir().join("todos");
+    let files = [
+        ("bad.json", "{"),
+        (
+            "future.json",
+            r#"{"schemaVersion":99,"id":"future","name":"x"}"#,
+        ),
+        ("wrong.json", r#"{"id":"other","name":"x"}"#),
+    ];
+    for (name, text) in files {
+        write_json(&dir.join(name), text);
+    }
+    let mut hooks = BootHooks::new();
+    BackupCommands::register_boot_hooks(&mut hooks);
+    store.boot(hooks).unwrap();
+    let snapshot = TodoCommands::open_legacy_snapshot(store);
+    assert!(snapshot.lists().unwrap().is_empty());
+    for (name, text) in files {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text);
+    }
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), files.len());
+}

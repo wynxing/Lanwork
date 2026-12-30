@@ -7,7 +7,7 @@
 mod http;
 mod tools;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,6 @@ use crate::notes::NoteCommands;
 use crate::storage::{
     self, Error as StorageError, IoAction, Store, is_supported_schema, lock_mutex,
 };
-use crate::todos::TodoCommands;
 
 pub use http::DEFAULT_PORT;
 
@@ -34,7 +33,6 @@ const MAX_NAME_CHARS: usize = 80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     Clients,
-    Conflict,
 }
 
 /// 已授权的客户端。没有 token。
@@ -43,14 +41,6 @@ pub struct ClientView {
     pub id: String,
     pub name: String,
     pub connected: bool,
-}
-
-/// 还没选定的外部提交。名称是先到的那个客户端。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConflictView {
-    pub id: String,
-    pub title: String,
-    pub client: String,
 }
 
 /// 授权刚完成时交还的原文。调用方只展示这一次，本结构不进入日志。
@@ -142,19 +132,12 @@ pub struct ExternalAi {
 }
 
 impl ExternalAi {
-    pub fn open(store: Store, todos: TodoCommands, notes: Option<NoteCommands>) -> Self {
-        Self::open_at(store, todos, notes, DEFAULT_PORT)
+    pub fn open(store: Store, notes: Option<NoteCommands>) -> Self {
+        Self::open_at(store, notes, DEFAULT_PORT)
     }
 
     /// `port` 为启动时尝试绑定的端口。绑定失败时保留文件里的开关。
-    ///
-    /// 保留 `_todos` 参数仅用于兼容现有 `panel.rs` 调用方；内部不再持有或读写待办。
-    pub fn open_at(
-        store: Store,
-        _todos: TodoCommands,
-        notes: Option<NoteCommands>,
-        port: u16,
-    ) -> Self {
+    pub fn open_at(store: Store, notes: Option<NoteCommands>, port: u16) -> Self {
         let file = load_file(&store);
         let enabled = file.enabled && !file.refused;
         let ai = Self {
@@ -347,29 +330,6 @@ impl ExternalAi {
         lock_mutex(&self.shared.sessions).retain(|_, session| session.client_id != id);
         self.notify(Notice::Clients);
         Ok(())
-    }
-
-    /// 兼容现有 `panel.rs` 调用方。待办 MCP 工具停用后不再产生待办保存冲突。
-    #[must_use]
-    pub fn conflicts(&self) -> Vec<ConflictView> {
-        Vec::new()
-    }
-
-    /// 兼容现有 `panel.rs` 调用方。待办 MCP 工具停用后无待办冲突可丢弃。
-    pub fn keep_local(&self, _id: &str) {}
-
-    /// 兼容现有 `panel.rs` 调用方。待办 MCP 工具停用后无外部待办提交可应用。
-    pub fn keep_external(&self, _id: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// 兼容现有 `panel.rs` 调用方。待办 MCP 工具停用后不再跟踪待办未写盘集合。
-    pub fn set_dirty(&self, _ids: HashSet<String>) {}
-
-    /// 兼容现有 `panel.rs` 调用方。
-    #[must_use]
-    pub fn is_dirty(&self, _id: &str) -> bool {
-        false
     }
 
     /// 测试把会话空闲改短。正式路径是 60 秒。
@@ -778,10 +738,9 @@ mod tests {
             local_app_data: temp.path().join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
-        let ai = ExternalAi::open(store, todos, Some(notes));
+        let ai = ExternalAi::open(store, Some(notes));
         (temp, ai)
     }
 
@@ -871,7 +830,7 @@ mod tests {
         let todo_path = store.data_dir().join("todos").join(format!("{inbox}.json"));
         let before = std::fs::read(&todo_path).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
-        let ai = ExternalAi::open(store, todos, Some(notes));
+        let ai = ExternalAi::open(store, Some(notes));
         ai.set_enabled_at(true, 0).unwrap();
         let issued = ai.authorize("Claude").unwrap();
         for name in [
@@ -897,8 +856,6 @@ mod tests {
             assert_eq!(denied, "未授权", "{name}");
         }
         assert_eq!(std::fs::read(&todo_path).unwrap(), before);
-        assert!(ai.conflicts().is_empty());
-        assert!(!ai.is_dirty(&id));
         ai.shutdown();
     }
 
@@ -912,8 +869,7 @@ mod tests {
             local_app_data: temp.path().join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         std::fs::create_dir_all(store.data_dir()).unwrap();
         std::fs::write(
@@ -923,7 +879,7 @@ mod tests {
         .unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let ai = ExternalAi::open_at(store, todos, Some(notes), port);
+        let ai = ExternalAi::open_at(store, Some(notes), port);
         assert!(ai.enabled());
         assert!(ai.unavailable());
         assert!(ai.port().is_none());

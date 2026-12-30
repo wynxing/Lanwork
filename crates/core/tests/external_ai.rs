@@ -60,7 +60,7 @@ impl Harness {
         let todos = TodoCommands::open(store.clone());
         todos.boot().unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
-        let ai = ExternalAi::open(store.clone(), todos.clone(), Some(notes.clone()));
+        let ai = ExternalAi::open(store.clone(), Some(notes.clone()));
         Self {
             temp,
             store,

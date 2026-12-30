@@ -45,7 +45,7 @@ fn open(dark: bool, width: f32, height: f32, scale: f32) -> (Panel, Rc<MinimalSo
     ui.set_solid_color(slint::Color::from_argb_encoded(
         0xff00_0000 | lanwork_core::shell::solid_rgb(dark),
     ));
-    ui.set_tab(4);
+    ui.set_tab(3);
     ui.set_tab_titles(ModelRc::new(VecModel::from(
         lanwork_core::panel::PanelTab::ALL
             .iter()

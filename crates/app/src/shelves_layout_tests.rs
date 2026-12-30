@@ -54,7 +54,7 @@ fn open() -> Panel {
     window.set_size(slint::PhysicalSize::new(760, 560));
     let ui = Panel::new().expect("panel");
     ui.set_dark(false);
-    ui.set_tab(2);
+    ui.set_tab(1);
     let data = ui.global::<ShelvesPageData>();
     data.set_groups(ModelRc::new(VecModel::from(vec![
         group("资料", false),
@@ -544,14 +544,13 @@ fn open_sized(
     } else {
         slint::Color::from_rgb_u8(0xfb, 0xf6, 0xee)
     });
-    ui.set_tab(2);
-    ui.set_tab_titles(ModelRc::new(VecModel::from(vec![
-        "待办".into(),
-        "便签".into(),
-        "收纳".into(),
-        "应用".into(),
-        "设置".into(),
-    ])));
+    ui.set_tab(1);
+    ui.set_tab_titles(ModelRc::new(VecModel::from(
+        lanwork_core::panel::PanelTab::ALL
+            .iter()
+            .map(|t| slint::SharedString::from(t.title()))
+            .collect::<Vec<_>>(),
+    )));
     let data = ui.global::<ShelvesPageData>();
     data.set_groups(ModelRc::new(VecModel::from(vec![
         group("工作资料", false),
@@ -977,14 +976,13 @@ fn shelf_retire_shots() {
         } else {
             slint::Color::from_rgb_u8(0xfb, 0xf6, 0xee)
         });
-        ui.set_tab(2);
-        ui.set_tab_titles(ModelRc::new(VecModel::from(vec![
-            "待办".into(),
-            "便签".into(),
-            "收纳".into(),
-            "应用".into(),
-            "设置".into(),
-        ])));
+        ui.set_tab(1);
+        ui.set_tab_titles(ModelRc::new(VecModel::from(
+            lanwork_core::panel::PanelTab::ALL
+                .iter()
+                .map(|t| slint::SharedString::from(t.title()))
+                .collect::<Vec<_>>(),
+        )));
         let data = ui.global::<ShelvesPageData>();
         data.set_groups(ModelRc::new(VecModel::from(vec![
             ShelfGroupRow {

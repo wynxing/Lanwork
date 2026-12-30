@@ -408,7 +408,16 @@ impl Store {
         kind: CollectionKind,
     ) -> Result<LoadCollection<T>, Error> {
         let _guard = lock_mutex(&self.inner.write_lock);
-        self.inner.read_collection(kind)
+        self.inner.read_collection(kind, true)
+    }
+
+    /// 旧数据的兼容读取不挪动无法解码的文件，原件交给只读导出检查。
+    pub(crate) fn snapshot_collection<T: DeserializeOwned>(
+        &self,
+        kind: CollectionKind,
+    ) -> Result<LoadCollection<T>, Error> {
+        let _guard = lock_mutex(&self.inner.write_lock);
+        self.inner.read_collection(kind, false)
     }
 
     pub fn write_import_pending(&self, backup: &Path) -> Result<(), Error> {
@@ -651,6 +660,7 @@ impl Inner {
     fn read_collection<T: DeserializeOwned>(
         &self,
         kind: CollectionKind,
+        quarantine_invalid: bool,
     ) -> Result<LoadCollection<T>, Error> {
         let data_dir = self.data_dir_path();
         let dir = collection_dir(&data_dir, kind);
@@ -687,6 +697,9 @@ impl Inner {
                     id: id.to_owned(),
                     value,
                 }),
+                Err(_) if !quarantine_invalid => {
+                    self.log.warn("历史记录无法解析，保留原文件");
+                }
                 Err(err) => {
                     let quarantine = self.quarantine(&entry.path, &err);
                     quarantined.push(QuarantineInfo {
