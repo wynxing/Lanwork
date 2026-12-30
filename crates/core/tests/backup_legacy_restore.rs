@@ -703,3 +703,272 @@ fn legacy_import_keeps_replace_semantics_and_backups_include_todos_and_float() {
         .unwrap();
     assert_eq!(recovered.items, 4);
 }
+
+#[test]
+fn rollback_backup_never_overwrites_existing_or_source_import_zip() {
+    let temp = TempDir::new();
+    let local = open_store(temp.path(), "local");
+    seed_rich_legacy(&local);
+
+    let pkg_src = open_store(temp.path(), "pkg-src");
+    write_rel(
+        &pkg_src,
+        "notes/n9.json",
+        r#"{"schemaVersion":1,"body":"from-same-name-source"}"#,
+    );
+    let backups_dir = local.backups_dir();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+
+    // 1. 预占 import-2000.zip 为旧回滚包（且作为导入源包），验证源字节不变且不覆盖
+    let pre_existing = backups_dir.join("import-2000.zip");
+    BackupCommands::open(pkg_src)
+        .export(&pre_existing, 2000)
+        .unwrap();
+    let source_bytes = std::fs::read(&pre_existing).unwrap();
+
+    let commands = BackupCommands::open(local.clone());
+    let outcome = commands
+        .import_preserving_legacy_todos(&pre_existing, 2000)
+        .unwrap();
+    assert_eq!(std::fs::read(&pre_existing).unwrap(), source_bytes);
+    assert_eq!(
+        outcome.rollback_backup,
+        backups_dir.join("import-2000-1.zip")
+    );
+    assert!(local.read_import_pending().unwrap().is_none());
+    assert!(read_rel(&local, "notes/n9.json").contains("from-same-name-source"));
+
+    // 新生成的 import-2000-1.zip 可完整取回导入前 4 条历史待办与 2 条旧收纳关联
+    let extracted_out = temp.path().join("rollback-1.json");
+    let extracted = commands
+        .export_legacy_todos_from_package(&outcome.rollback_backup, &extracted_out, 2001)
+        .unwrap();
+    assert_eq!(extracted.items, 4);
+    assert_eq!(extracted.shelf_links, 2);
+
+    // 2. 再次同时间戳导入，自动递进到 import-2000-2.zip，且前两份均完好
+    let first_rollback_bytes = std::fs::read(&outcome.rollback_backup).unwrap();
+    let outcome2 = commands
+        .import_preserving_legacy_todos(&pre_existing, 2000)
+        .unwrap();
+    assert_eq!(std::fs::read(&pre_existing).unwrap(), source_bytes);
+    assert_eq!(
+        std::fs::read(&outcome.rollback_backup).unwrap(),
+        first_rollback_bytes
+    );
+    assert_eq!(
+        outcome2.rollback_backup,
+        backups_dir.join("import-2000-2.zip")
+    );
+    assert!(local.read_import_pending().unwrap().is_none());
+
+    // 3. 模拟使用 import-2000-2.zip 的 import.pending 中断恢复，不破坏预占的 import-2000.zip
+    let before_crash = snapshot(&local.data_dir());
+    local
+        .write_import_pending(&outcome2.rollback_backup)
+        .unwrap();
+    write_rel(&local, "notes/extra.json", r#"{"schemaVersion":1}"#);
+    let mut hooks = BootHooks::new();
+    BackupCommands::register_boot_hooks(&mut hooks);
+    let report = local.boot(hooks).unwrap();
+    assert!(report.import_recovered);
+    assert!(local.read_import_pending().unwrap().is_none());
+    assert_eq!(snapshot(&local.data_dir()), before_crash);
+    assert_eq!(std::fs::read(&pre_existing).unwrap(), source_bytes);
+}
+
+#[test]
+fn strict_purge_and_float_validation_keeps_optional_unknown_fields_and_tolerant_export() {
+    let temp = TempDir::new();
+    let pkg_src = open_store(temp.path(), "pkg-src");
+    write_rel(
+        &pkg_src,
+        "notes/n1.json",
+        r#"{"schemaVersion":1,"body":"clean"}"#,
+    );
+    let pkg = temp.path().join("clean.zip");
+    BackupCommands::open(pkg_src).export(&pkg, 100).unwrap();
+
+    // 1. todo-purge-pending.json schemaVersion=99：保护导入/预览必须拒绝，且不破坏 #229 宽容只读提取
+    let purge_local = open_store(temp.path(), "purge-99");
+    write_rel(
+        &purge_local,
+        "todo-purge-pending.json",
+        r#"{"schemaVersion":99,"ids":["abc"]}"#,
+    );
+    let before = snapshot(&purge_local.data_dir());
+    let commands = BackupCommands::open(purge_local.clone());
+    assert!(commands.inspect_preserving_legacy_todos(&pkg).is_err());
+    assert!(commands.import_preserving_legacy_todos(&pkg, 200).is_err());
+    assert!(purge_local.read_import_pending().unwrap().is_none());
+    assert_eq!(snapshot(&purge_local.data_dir()), before);
+    // #229 只读导出仍保持宽容告警
+    let export_out = temp.path().join("legacy-export.json");
+    let export_summary = commands.export_legacy_todos(&export_out, 201).unwrap();
+    assert_eq!(export_summary.pending_purge_queue_count, 1);
+
+    // 2. todo-float.json 字段类型异常（本地及包内）必须拒绝
+    for (label, content) in [
+        (
+            "float-bad-shown-window",
+            r#"{"schemaVersion":1,"floatShown":42,"floatWindow":"bad"}"#,
+        ),
+        (
+            "float-bad-dock",
+            r#"{"schemaVersion":1,"floatDock":{"edge":"bottom","offset":1,"collapsed":false}}"#,
+        ),
+        (
+            "float-bad-stack",
+            r#"{"schemaVersion":1,"floatStack":{"id":"","index":0,"current":true}}"#,
+        ),
+    ] {
+        let local = open_store(temp.path(), label);
+        write_rel(&local, "todo-float.json", content);
+        let snap = snapshot(&local.data_dir());
+        let cmds = BackupCommands::open(local.clone());
+        assert!(
+            cmds.inspect_preserving_legacy_todos(&pkg).is_err(),
+            "{label}"
+        );
+        assert!(
+            cmds.import_preserving_legacy_todos(&pkg, 300).is_err(),
+            "{label}"
+        );
+        assert!(local.read_import_pending().unwrap().is_none(), "{label}");
+        assert_eq!(snapshot(&local.data_dir()), snap, "{label}");
+    }
+
+    let bad_float_pkg_src = open_store(temp.path(), "bad-float-pkg-src");
+    write_rel(
+        &bad_float_pkg_src,
+        "todo-float.json",
+        r#"{"schemaVersion":1,"floatShown":42,"floatWindow":"bad"}"#,
+    );
+    let bad_float_pkg = temp.path().join("bad-float.zip");
+    BackupCommands::open(bad_float_pkg_src)
+        .export(&bad_float_pkg, 301)
+        .unwrap();
+    let clean = open_store(temp.path(), "clean-for-bad-float-pkg");
+    assert!(
+        BackupCommands::open(clean)
+            .import_preserving_legacy_todos(&bad_float_pkg, 302)
+            .is_err()
+    );
+
+    // 3. 缺省可选字段与未知扩展字段仍允许通过并原样保留
+    let ext_local = open_store(temp.path(), "ext-ok");
+    write_rel(
+        &ext_local,
+        "todo-purge-pending.json",
+        r#"{"schemaVersion":1,"customPurgeExt":true}"#,
+    );
+    write_rel(
+        &ext_local,
+        "todo-float.json",
+        r#"{"schemaVersion":1,"customFloatExt":{"keep":1}}"#,
+    );
+    let ext_out = BackupCommands::open(ext_local.clone())
+        .import_preserving_legacy_todos(&pkg, 310)
+        .unwrap();
+    assert!(ext_out.legacy.complete);
+    assert!(read_rel(&ext_local, "todo-float.json").contains("\"customFloatExt\":{\"keep\":1}"));
+}
+
+#[test]
+fn conflicting_same_id_shelf_links_and_float_only_conflict_messages() {
+    let temp = TempDir::new();
+
+    // 1. 同 ID 不同标题 + 包内收纳引用该 ID（本机收纳已移除 todoIds）
+    let local = open_store(temp.path(), "same-id-local");
+    write_rel(
+        &local,
+        "todos/inbox.json",
+        r#"{"schemaVersion":1,"id":"inbox","items":[{"id":"i1a2c1e09045-6","title":"本机修改标题","completed":false}]}"#,
+    );
+    write_rel(
+        &local,
+        "shelves/s19b6a1f61001.json",
+        r#"{"schemaVersion":1,"name":"收纳一组"}"#,
+    );
+
+    let pkg_src = open_store(temp.path(), "same-id-pkg");
+    write_rel(
+        &pkg_src,
+        "todos/inbox.json",
+        r#"{"schemaVersion":1,"id":"inbox","items":[{"id":"i1a2c1e09045-6","title":"包内原始标题","completed":false}]}"#,
+    );
+    write_rel(
+        &pkg_src,
+        "shelves/s19b6a1f61001.json",
+        r#"{"schemaVersion":1,"name":"收纳一组","todoIds":["i1a2c1e09045-6"]}"#,
+    );
+    let pkg = temp.path().join("same-id.zip");
+    BackupCommands::open(pkg_src).export(&pkg, 400).unwrap();
+
+    let out = BackupCommands::open(local.clone())
+        .import_preserving_legacy_todos(&pkg, 401)
+        .unwrap();
+    assert_eq!(
+        out.legacy.disposition,
+        LegacyTodoRestoreDisposition::PreservedLocalWithConflicts
+    );
+    assert_eq!(out.legacy.orphaned_imported_shelf_todo_links, 0);
+    assert_eq!(out.legacy.uncertain_imported_shelf_todo_links, 1);
+    assert_eq!(
+        out.legacy.uncertain_imported_shelf_todo_link_files,
+        vec!["shelves/s19b6a1f61001.json".to_owned()]
+    );
+    let msg = restore_report_text(&out.legacy);
+    assert!(msg.contains("同 ID 内容不同或来源不确定"), "{msg}");
+    assert!(msg.contains("对照原包核对"), "{msg}");
+    // 包内收纳原字节保留，未重写；本机待办未覆盖
+    assert!(read_rel(&local, "shelves/s19b6a1f61001.json").contains("i1a2c1e09045-6"));
+    assert!(read_rel(&local, "todos/inbox.json").contains("本机修改标题"));
+
+    // 2. 包内收纳引用了本机碰巧存在的 ID，但包内本身未定义该待办 -> 来源不确定
+    let src_no_todo = open_store(temp.path(), "src-no-todo");
+    write_rel(
+        &src_no_todo,
+        "shelves/s19b6a1f61001.json",
+        r#"{"schemaVersion":1,"name":"无待办包的收纳","todoIds":["i1a2c1e09045-6"]}"#,
+    );
+    let pkg_no_todo = temp.path().join("no-todo-shelf.zip");
+    BackupCommands::open(src_no_todo)
+        .export(&pkg_no_todo, 402)
+        .unwrap();
+    let out_uncertain = BackupCommands::open(local)
+        .import_preserving_legacy_todos(&pkg_no_todo, 403)
+        .unwrap();
+    assert_eq!(out_uncertain.legacy.orphaned_imported_shelf_todo_links, 0);
+    assert_eq!(out_uncertain.legacy.uncertain_imported_shelf_todo_links, 1);
+
+    // 3. 仅 todo-float.json 冲突时，不提示可从 ZIP 提取历史待办 JSON
+    let float_local = open_store(temp.path(), "float-conflict-local");
+    write_rel(
+        &float_local,
+        "todo-float.json",
+        r#"{"schemaVersion":1,"floatWindow":{"x":10,"y":20,"width":200,"height":300}}"#,
+    );
+    let float_pkg_src = open_store(temp.path(), "float-conflict-pkg");
+    write_rel(
+        &float_pkg_src,
+        "todo-float.json",
+        r#"{"schemaVersion":1,"floatWindow":{"x":99,"y":88,"width":200,"height":300}}"#,
+    );
+    let float_pkg = temp.path().join("float-conflict.zip");
+    BackupCommands::open(float_pkg_src)
+        .export(&float_pkg, 410)
+        .unwrap();
+    let out_float = BackupCommands::open(float_local.clone())
+        .import_preserving_legacy_todos(&float_pkg, 411)
+        .unwrap();
+    assert_eq!(
+        out_float.legacy.disposition,
+        LegacyTodoRestoreDisposition::PreservedLocalWithConflicts
+    );
+    assert!(!out_float.legacy.package_has_extractable_todos);
+    let float_msg = restore_report_text(&out_float.legacy);
+    assert!(!float_msg.contains("可直接从备份 ZIP 提取"), "{float_msg}");
+    assert!(float_msg.contains("不含可提取的历史待办"), "{float_msg}");
+    assert!(read_rel(&float_local, "todo-float.json").contains("\"x\":10"));
+}

@@ -1135,6 +1135,8 @@ pub(crate) struct LegacyAudit {
     pub files: BTreeMap<String, Vec<u8>>,
     /// 所有 `todos/*.json` 内出现过的条目 `id`。
     pub todo_ids: BTreeSet<String>,
+    /// 每个条目 `id` 对应的 `(清单相对路径, 原始 JSON 对象)` 列表，用于核对导入收纳关联是否一致。
+    pub items_by_id: BTreeMap<String, Vec<(String, Value)>>,
     pub item_count: usize,
     /// `shelves/<id>.json` 中带 `todoId`/`todoIds` 的关联快照。
     pub shelf_links: BTreeMap<String, ShelfLinkSnapshot>,
@@ -1265,10 +1267,10 @@ pub(crate) fn audit_local_legacy(store: &Store) -> LegacyAudit {
     if storage::fs_exists(&float_path) {
         match storage::fs_read(&float_path) {
             Ok(bytes) => {
-                if let Err(err) = package::check_document(&bytes) {
+                if let Err(reason) = validate_todo_float_bytes(&bytes) {
                     collector.unreadable_files.push(UnreadableFile {
                         file: "todo-float.json".to_owned(),
-                        reason: err.to_string(),
+                        reason,
                     });
                 } else {
                     files.insert("todo-float.json".to_owned(), bytes);
@@ -1309,7 +1311,18 @@ pub(crate) fn audit_local_legacy(store: &Store) -> LegacyAudit {
             }
         }
     }
-    read_purge_pending(&data_dir.join(PURGE_PENDING_FILE), &mut collector);
+    let purge_path = data_dir.join(PURGE_PENDING_FILE);
+    read_purge_pending(&purge_path, &mut collector);
+    // `read_purge_pending` 对 #229 只读导出保持宽容告警；恢复保护路径在此额外拒绝不支持的 `schemaVersion`。
+    if storage::fs_exists(&purge_path)
+        && let Ok(bytes) = storage::fs_read(&purge_path)
+        && let Err(err) = package::check_document(&bytes)
+    {
+        collector.unreadable_files.push(UnreadableFile {
+            file: PURGE_PENDING_FILE.to_owned(),
+            reason: err.to_string(),
+        });
+    }
 
     finish_audit(collector, files)
 }
@@ -1332,10 +1345,10 @@ pub(crate) fn audit_package_legacy(files: &[StoredFile]) -> LegacyAudit {
                 legacy_files.insert(file.name.clone(), file.bytes.clone());
             }
             Ok(Kind::TodoFloat) => {
-                if let Err(err) = package::check_document(&file.bytes) {
+                if let Err(reason) = validate_todo_float_bytes(&file.bytes) {
                     collector.unreadable_files.push(UnreadableFile {
                         file: file.name.clone(),
-                        reason: err.to_string(),
+                        reason,
                     });
                     continue;
                 }
@@ -1349,6 +1362,85 @@ pub(crate) fn audit_package_legacy(files: &[StoredFile]) -> LegacyAudit {
         }
     }
     finish_audit(collector, legacy_files)
+}
+
+/// 严格校验 `todo-float.json` 的已知字段类型；缺省或 `null` 以及未知扩展字段均允许并保留。
+fn validate_todo_float_bytes(bytes: &[u8]) -> Result<(), String> {
+    package::check_document(bytes).map_err(|err| err.to_string())?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "JSON 无法解析".to_owned())?;
+    let Some(obj) = value.as_object() else {
+        return Err("不是 JSON 对象".to_owned());
+    };
+    if let Some(window) = obj.get("floatWindow").filter(|v| !v.is_null()) {
+        let Some(wobj) = window.as_object() else {
+            return Err("floatWindow 字段不是对象".to_owned());
+        };
+        let x_ok = wobj
+            .get("x")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_some();
+        let y_ok = wobj
+            .get("y")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_some();
+        let w_ok = wobj
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some();
+        let h_ok = wobj
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some();
+        if !(x_ok && y_ok && w_ok && h_ok) {
+            return Err("floatWindow 字段格式无效".to_owned());
+        }
+    }
+    if let Some(dock) = obj.get("floatDock").filter(|v| !v.is_null())
+        && crate::notes::FloatDock::from_json(dock).is_none()
+    {
+        return Err("floatDock 字段格式无效".to_owned());
+    }
+    if let Some(stack) = obj.get("floatStack").filter(|v| !v.is_null())
+        && crate::notes::FloatStackSlot::from_json(stack).is_none()
+    {
+        return Err("floatStack 字段格式无效".to_owned());
+    }
+    if let Some(shown) = obj.get("floatShown").filter(|v| !v.is_null())
+        && !shown.is_boolean()
+    {
+        return Err("floatShown 字段不是布尔值".to_owned());
+    }
+    Ok(())
+}
+
+fn collect_raw_items_by_id(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, Vec<(String, Value)>> {
+    let mut by_id: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    for (rel, bytes) in files {
+        if !rel.starts_with("todos/") {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        let Some(Value::Array(items)) = obj.get("items") else {
+            continue;
+        };
+        for item in items {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                by_id
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push((rel.clone(), item.clone()));
+            }
+        }
+    }
+    by_id
 }
 
 fn finish_audit(mut collector: Collector, files: BTreeMap<String, Vec<u8>>) -> LegacyAudit {
@@ -1366,6 +1458,7 @@ fn finish_audit(mut collector: Collector, files: BTreeMap<String, Vec<u8>>) -> L
             }
         }
     }
+    let items_by_id = collect_raw_items_by_id(&files);
     let shelf_links = collector
         .shelf_links
         .into_iter()
@@ -1382,6 +1475,7 @@ fn finish_audit(mut collector: Collector, files: BTreeMap<String, Vec<u8>>) -> L
     LegacyAudit {
         files,
         todo_ids,
+        items_by_id,
         item_count,
         shelf_links,
         pending_purge_queue_count: collector.pending_purge_queue_count,

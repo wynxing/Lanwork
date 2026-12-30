@@ -58,6 +58,10 @@ pub struct LegacyTodoRestoreReport {
     pub pre_import_shelf_links_changed: bool,
     pub pre_import_shelf_links_changed_files: Vec<String>,
     pub orphaned_imported_shelf_todo_links: usize,
+    /// 导入收纳中指向「本机同 ID 但内容不同、或包内未定义/来源不确定」的待办关联数量。
+    pub uncertain_imported_shelf_todo_links: usize,
+    /// 含有上述不确定或不一致待办关联的导入收纳文件相对路径。
+    pub uncertain_imported_shelf_todo_link_files: Vec<String>,
     pub local_pending_purge_queue_count: usize,
     pub quarantined_files: Vec<String>,
     /// 没有既有 `*.corrupt-*` 隔离文件时为真。损坏或不可读的历史文件会在写入前直接报错。
@@ -94,11 +98,21 @@ pub fn restore_report_text(report: &LegacyTodoRestoreReport) -> String {
                 report.preserved_local_files.len()
             )
         }
-        LegacyTodoRestoreDisposition::PreservedLocalWithConflicts => format!(
-            "已保留本机 {} 份历史文件，{} 份冲突或未混入，可直接从备份 ZIP 提取",
-            report.preserved_local_files.len(),
-            report.conflicts.len()
-        ),
+        LegacyTodoRestoreDisposition::PreservedLocalWithConflicts => {
+            if report.package_has_extractable_todos {
+                format!(
+                    "已保留本机 {} 份历史文件，{} 份冲突或未混入，可直接从备份 ZIP 提取历史待办",
+                    report.preserved_local_files.len(),
+                    report.conflicts.len()
+                )
+            } else {
+                format!(
+                    "已保留本机 {} 份历史文件，{} 份悬浮窗文件冲突或未混入（包内不含可提取的历史待办 JSON）",
+                    report.preserved_local_files.len(),
+                    report.conflicts.len()
+                )
+            }
+        }
     };
     let mut parts = vec![base];
     if report.pre_import_shelf_links_changed {
@@ -111,6 +125,12 @@ pub fn restore_report_text(report: &LegacyTodoRestoreReport) -> String {
         parts.push(format!(
             "导入收纳含 {} 条未匹配本机历史待办的关联",
             report.orphaned_imported_shelf_todo_links
+        ));
+    }
+    if report.uncertain_imported_shelf_todo_links > 0 {
+        parts.push(format!(
+            "导入收纳含 {} 条与本机同 ID 内容不同或来源不确定的待办关联，请对照原包核对",
+            report.uncertain_imported_shelf_todo_links
         ));
     }
     if !report.quarantined_files.is_empty() {
@@ -341,10 +361,29 @@ impl BackupService {
     }
 
     /// 导入失败时用来写回的原字节。不走 [`package::collect`] 的再校验。
-    fn write_raw_named(&self, file_name: &str, now_ms: i64) -> Result<PathBuf, BackupError> {
+    /// 使用非覆盖原子发布；若 `import-{now_ms}.zip` 已存在，自动选用 `-1`、`-2` ... 后缀，
+    /// 避免覆盖既有回滚包或用户正在导入的同名源包。
+    fn write_raw_named(&self, stem: &str, now_ms: i64) -> Result<PathBuf, BackupError> {
         let files = package::collect_raw(&self.store)?;
         let (files, _) = package::with_manifest(files, now_ms)?;
-        self.write_package(file_name, &files)
+        let bytes = zipstore::write_stored(&files)?;
+        let dir = self.store.backups_dir();
+        storage::fs_create_dir_all(&dir).map_err(|_| BackupError::io("无法创建目录", &dir))?;
+        const MAX_ATTEMPTS: usize = 1000;
+        for attempt in 0..MAX_ATTEMPTS {
+            let file_name = if attempt == 0 {
+                format!("{stem}.zip")
+            } else {
+                format!("{stem}-{attempt}.zip")
+            };
+            let path = dir.join(&file_name);
+            match storage::atomic_write_new(&path, &bytes) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(BackupError::io("无法写入", &path)),
+            }
+        }
+        Err(BackupError::Rejected("无法创建不重名的导入前回滚包"))
     }
 
     fn write_package(&self, file_name: &str, files: &[StoredFile]) -> Result<PathBuf, BackupError> {
@@ -359,7 +398,7 @@ impl BackupService {
         now_ms: i64,
         mode: ApplyMode,
     ) -> Result<(Vec<EntityChanged>, PathBuf), BackupError> {
-        let backup = self.write_raw_named(&format!("import-{now_ms}.zip"), now_ms)?;
+        let backup = self.write_raw_named(&format!("import-{now_ms}"), now_ms)?;
         self.store.write_import_pending_holding_lock(&backup)?;
         let events = match apply(&self.store, files, mode) {
             Ok(events) => events,
@@ -429,7 +468,8 @@ pub(crate) fn recover_import(store: &Store, pending: &ImportPending) -> Result<(
 
 fn plan_legacy_restore(local: &LegacyAudit, pkg: &LegacyAudit) -> (LegacyTodoRestoreReport, bool) {
     let local_has = local.has_legacy_files();
-    let pkg_has = !pkg.files.is_empty();
+    let pkg_has_legacy = !pkg.files.is_empty();
+    let pkg_has_todos = pkg.files.keys().any(|name| name.starts_with("todos/"));
     let restore_package_legacy = !local_has;
 
     let mut restored_files = Vec::new();
@@ -462,7 +502,7 @@ fn plan_legacy_restore(local: &LegacyAudit, pkg: &LegacyAudit) -> (LegacyTodoRes
         }
     }
 
-    let disposition = match (local_has, pkg_has, conflicts.is_empty()) {
+    let disposition = match (local_has, pkg_has_legacy, conflicts.is_empty()) {
         (false, false, _) => LegacyTodoRestoreDisposition::NoneInEither,
         (false, true, _) => LegacyTodoRestoreDisposition::RestoredFromPackage,
         (true, _, true) => LegacyTodoRestoreDisposition::PreservedLocal,
@@ -486,11 +526,26 @@ fn plan_legacy_restore(local: &LegacyAudit, pkg: &LegacyAudit) -> (LegacyTodoRes
     } else {
         &local.todo_ids
     };
+    let local_has_quarantined_todos = local
+        .quarantined_files
+        .iter()
+        .any(|name| name.starts_with("todos/"));
     let mut orphaned_imported_shelf_todo_links = 0usize;
-    for pkg_link in pkg.shelf_links.values() {
+    let mut uncertain_imported_shelf_todo_links = 0usize;
+    let mut uncertain_files = std::collections::BTreeSet::new();
+    for (shelf_file, pkg_link) in &pkg.shelf_links {
         for todo_id in &pkg_link.todo_ids {
             if !effective_todo_ids.contains(todo_id) {
                 orphaned_imported_shelf_todo_links += 1;
+            } else if !restore_package_legacy {
+                let matches_pkg_item = matches!(
+                    (pkg.items_by_id.get(todo_id), local.items_by_id.get(todo_id)),
+                    (Some(pkg_items), Some(local_items)) if pkg_items == local_items
+                );
+                if !matches_pkg_item || local_has_quarantined_todos {
+                    uncertain_imported_shelf_todo_links += 1;
+                    uncertain_files.insert(shelf_file.clone());
+                }
             }
         }
     }
@@ -503,11 +558,13 @@ fn plan_legacy_restore(local: &LegacyAudit, pkg: &LegacyAudit) -> (LegacyTodoRes
         preserved_local_files,
         unchanged_files,
         conflicts,
-        package_has_extractable_todos: pkg_has,
+        package_has_extractable_todos: pkg_has_todos,
         pre_import_shelves_with_todo_links: local.shelf_links.len(),
         pre_import_shelf_links_changed,
         pre_import_shelf_links_changed_files,
         orphaned_imported_shelf_todo_links,
+        uncertain_imported_shelf_todo_links,
+        uncertain_imported_shelf_todo_link_files: uncertain_files.into_iter().collect(),
         local_pending_purge_queue_count: local.pending_purge_queue_count,
         complete: local.quarantined_files.is_empty(),
         quarantined_files: local.quarantined_files.clone(),
