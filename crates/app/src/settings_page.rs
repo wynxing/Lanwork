@@ -1,6 +1,6 @@
 //! 面板的设置页。左边五个分类，右边是当前分类。
 //! 常规：开机启动、热角、搜索条热键、主题、网页搜索引擎。
-//! 待办：安静时段、「稍后」天数。数据：当前数据目录、更换并迁移、立即备份、导出和导入。
+//! 通知：安静时段。数据：当前数据目录、更换并迁移、立即备份、导出和导入。
 //! 其他：关于与更新、外部 AI、隐藏的应用。
 //!
 //! 决定在 `lanwork_core::panel` 和 `lanwork_core::shell`：先写 `config.json`，成功后才写注册表、
@@ -20,15 +20,14 @@ use lanwork_core::backup::{
     self, BackupCommands, LegacySafeImportConfirmation, LegacySafeImportOutcome, MigrateError,
 };
 use lanwork_core::config::{
-    CLOCK_FORMAT_ERROR, ConfigCommands, QuietHours, SNOOZE_DAYS_ERROR, default_quiet_hours,
-    parse_clock,
+    CLOCK_FORMAT_ERROR, ConfigCommands, QuietHours, default_quiet_hours, parse_clock,
 };
 use lanwork_core::dispatch::Dispatch;
 use lanwork_core::external_ai::ExternalAi;
 use lanwork_core::panel::{
     SafeImportConfirmOutcome, SafeImportError, SafeImportState, change_hot_corner,
-    change_launch_at_startup, change_quiet_hours, change_snooze_days, change_theme,
-    change_web_search_engine, hot_corner_at, hot_corner_titles, parse_snooze_days,
+    change_launch_at_startup, change_quiet_hours, change_theme,
+    change_web_search_engine, hot_corner_at, hot_corner_titles, 
     rollback_display_path, sanitize_post_import_error, settings_rows, startup_error_text, theme_at,
     theme_titles, web_engine_at, web_engine_titles,
 };
@@ -129,9 +128,6 @@ impl SettingsPage {
         });
         data.on_commit_quiet_end(|text| {
             with_settings(move |page, ui| page.commit_quiet_end(ui, &text));
-        });
-        data.on_commit_snooze(|text| {
-            with_settings(move |page, ui| page.commit_snooze(ui, &text));
         });
         data.on_choose_section(|index| {
             with_settings(move |page, ui| page.choose_section(ui, index));
@@ -287,7 +283,6 @@ impl SettingsPage {
         data.set_quiet_on(rows.quiet_on);
         data.set_quiet_start(rows.quiet_start.into());
         data.set_quiet_end(rows.quiet_end.into());
-        data.set_snooze_days(rows.snooze_days.into());
         data.set_data_dir(self.store.data_dir().display().to_string().into());
         data.set_import_recovered(crate::host::import_was_recovered());
         if !self.busy.get() {
@@ -1201,18 +1196,6 @@ impl SettingsPage {
         change_quiet_hours(&self.commands, hours)
             .map(|_| ())
             .map_err(|err| err.to_string())
-    }
-
-    fn commit_snooze(&mut self, ui: &Panel, text: &str) {
-        self.cancel_recording(ui);
-        let Some(days) = parse_snooze_days(text) else {
-            self.finish(ui, Err(SNOOZE_DAYS_ERROR.to_owned()));
-            return;
-        };
-        let result = change_snooze_days(&self.commands, days)
-            .map(|_| ())
-            .map_err(|err| err.to_string());
-        self.finish(ui, result);
     }
 
     /// 离开「常规」时放弃正在录入的热键。分类本身不写入配置。

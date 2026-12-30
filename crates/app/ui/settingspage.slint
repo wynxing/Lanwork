@@ -76,7 +76,6 @@ export global SettingsPageData {
     in property <bool> quiet-on;
     in property <string> quiet-start;
     in property <string> quiet-end;
-    in property <string> snooze-days;
     in property <int> field-reset;
     in property <string> data-dir;
     in property <string> data-dir-action: "更换";
@@ -121,7 +120,6 @@ export global SettingsPageData {
     callback set-quiet(bool);
     callback commit-quiet-start(string);
     callback commit-quiet-end(string);
-    callback commit-snooze(string);
     callback choose-section(int);
     callback choose-data-dir();
     callback backup-now();
@@ -170,6 +168,10 @@ export global SettingsPageData {
     in-out property <SettingsLayoutBox> apps-refresh-row;
     in-out property <SettingsLayoutBox> apps-refresh-btn;
     in-out property <SettingsLayoutBox> apps-refresh-status-box;
+    in-out property <SettingsLayoutBox> quiet-row;
+    in-out property <SettingsLayoutBox> quiet-switch;
+    in-out property <SettingsLayoutBox> quiet-start-box;
+    in-out property <SettingsLayoutBox> quiet-end-box;
     in-out property <SettingsLayoutBox> data-scroll-box;
     in-out property <SettingsLayoutBox> import-row;
     in-out property <SettingsLayoutBox> import-tools-box;
@@ -387,9 +389,32 @@ component GeneralPage inherits Rectangle {
     }
 }
 
-component TodoPage inherits Rectangle {
+component NotificationsPage inherits Rectangle {
     in property <Ink> c;
     in property <bool> dark;
+
+    function hidden-box() -> SettingsLayoutBox {
+        { shown: false, x: 0px, y: 0px, w: 0px, h: 0px }
+    }
+
+    function layout-box(x: length, y: length, w: length, h: length) -> SettingsLayoutBox {
+        { shown: true, x: x, y: y, w: w, h: h }
+    }
+
+    property <bool> q-on: SettingsPageData.quiet-on;
+    changed q-on => {
+        if (!self.q-on) {
+            SettingsPageData.quiet-start-box = root.hidden-box();
+            SettingsPageData.quiet-end-box = root.hidden-box();
+        }
+    }
+
+    init => {
+        if (!SettingsPageData.quiet-on) {
+            SettingsPageData.quiet-start-box = root.hidden-box();
+            SettingsPageData.quiet-end-box = root.hidden-box();
+        }
+    }
 
     VerticalLayout {
         padding-left: 16px;
@@ -401,7 +426,13 @@ component TodoPage inherits Rectangle {
             name: "安静时段";
             c: root.c;
 
-            ToggleSwitch {
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + quiet-sw.absolute-position.x + quiet-sw.absolute-position.y + quiet-sw.width + quiet-sw.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.quiet-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                SettingsPageData.quiet-switch = root.layout-box(quiet-sw.absolute-position.x, quiet-sw.absolute-position.y, quiet-sw.width, quiet-sw.height);
+            }
+
+            quiet-sw := ToggleSwitch {
                 x: 120px;
                 y: (parent.height - self.height) / 2;
                 checked: SettingsPageData.quiet-on;
@@ -414,6 +445,10 @@ component TodoPage inherits Rectangle {
             }
 
             if SettingsPageData.quiet-on: Field {
+                property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+                changed geom => {
+                    SettingsPageData.quiet-start-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                }
                 x: 172px;
                 y: (parent.height - self.height) / 2;
                 width: 72px;
@@ -438,6 +473,10 @@ component TodoPage inherits Rectangle {
             }
 
             if SettingsPageData.quiet-on: Field {
+                property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+                changed geom => {
+                    SettingsPageData.quiet-end-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                }
                 x: 268px;
                 y: (parent.height - self.height) / 2;
                 width: 72px;
@@ -447,23 +486,6 @@ component TodoPage inherits Rectangle {
                 c: root.c;
                 committed(text) => {
                     SettingsPageData.commit-quiet-end(text);
-                }
-            }
-        }
-
-        Row {
-            name: "稍后";
-            c: root.c;
-
-            Field {
-                x: 120px;
-                y: (parent.height - self.height) / 2;
-                width: 72px;
-                source-text: SettingsPageData.snooze-days;
-                reset: SettingsPageData.field-reset;
-                c: root.c;
-                committed(text) => {
-                    SettingsPageData.commit-snooze(text);
                 }
             }
         }
@@ -1539,7 +1561,7 @@ export component SettingsPage inherits Rectangle {
 
         NavItem {
             y: 48px;
-            name: "待办";
+            name: "通知";
             selected: root.section == 1;
             c: root.c;
             clicked => {
@@ -1620,7 +1642,7 @@ export component SettingsPage inherits Rectangle {
         dark: root.dark;
     }
 
-    if root.section == 1: TodoPage {
+    if root.section == 1: NotificationsPage {
         x: 132px;
         y: root.content-shift;
         width: parent.width - 132px;
