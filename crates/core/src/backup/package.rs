@@ -457,7 +457,7 @@ pub(crate) fn preserve_local_search_usage(name: &str, path: &Path) -> bool {
     !matches!(usage_bytes(&bytes), UsageBytes::Current)
 }
 
-fn check_document(bytes: &[u8]) -> Result<(), BackupError> {
+pub(crate) fn check_document(bytes: &[u8]) -> Result<(), BackupError> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| BackupError::Rejected("压缩包中的 JSON 无法解析"))?;
     let obj = value
