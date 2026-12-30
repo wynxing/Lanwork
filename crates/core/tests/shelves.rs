@@ -1000,3 +1000,65 @@ fn reloading_keeps_the_earliest_web_ref_when_files_disagree() {
     let disk = std::fs::read_to_string(dir.join("g2.json")).unwrap();
     assert!(!disk.contains("后"), "{disk}");
 }
+
+#[test]
+fn shelf_and_float_edits_preserve_legacy_todo_links_for_export() {
+    use lanwork_core::backup::BackupCommands;
+
+    let fix = fixture();
+    let dir = fix.store.collection_dir(CollectionKind::Shelves);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("single.json"),
+        r#"{"schemaVersion":1,"id":"single","name":"旧单条","order":0,"todoId":"t-single","refs":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mixed.json"),
+        r#"{"schemaVersion":1,"id":"mixed","name":"混合","order":1,"todoId":"t-a","todoIds":["t-b","t-a"],"noteIds":["n-1"],"refs":[],"webRefs":[{"url":"https://example.com/x","title":"示例","addedAt":1}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("todo-only.json"),
+        r#"{"schemaVersion":1,"id":"todo-only","name":"仅待办","order":2,"todoIds":["t-only"],"refs":[]}"#,
+    )
+    .unwrap();
+
+    let cmds = ShelfCommands::open(fix.store.clone()).unwrap();
+    let file = user_file(&fix, "keep.txt", b"hello");
+    cmds.rename_group("single", "旧单条-已改名").unwrap();
+    cmds.set_float("single", geometry(42), None).unwrap();
+    cmds.set_shown("single", true).unwrap();
+    cmds.add_refs(Some("mixed"), &[incoming(&file, false)])
+        .unwrap();
+    cmds.remove_ref("mixed", &file).unwrap();
+    cmds.set_float("todo-only", geometry(84), None).unwrap();
+
+    assert_eq!(cmds.get("single").unwrap().todo_ids, ["t-single"]);
+    assert_eq!(cmds.get("mixed").unwrap().todo_ids, ["t-a", "t-b"]);
+    assert_eq!(cmds.get("mixed").unwrap().note_ids, ["n-1"]);
+    assert_eq!(cmds.get("mixed").unwrap().web_refs.len(), 1);
+    assert_eq!(cmds.get("todo-only").unwrap().todo_ids, ["t-only"]);
+
+    let dest = fix._temp.path().join("legacy-export.json");
+    let summary = BackupCommands::open(fix.store.clone())
+        .export_legacy_todos(&dest, 1_767_012_000_000)
+        .unwrap();
+    assert_eq!(summary.shelf_links, 3);
+    assert_eq!(summary.mixed_shelves, 1);
+    let exported: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
+    let groups = exported["shelfLinks"].as_array().expect("shelfLinks");
+    assert_eq!(groups.len(), 3);
+    let find = |id: &str| {
+        groups
+            .iter()
+            .find(|group| group["shelfId"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {groups:?}"))
+    };
+    assert_eq!(find("single")["todoIds"], serde_json::json!(["t-single"]));
+    assert_eq!(find("mixed")["todoIds"], serde_json::json!(["t-a", "t-b"]));
+    assert_eq!(find("mixed")["hasNoteLinks"], serde_json::json!(true));
+    assert_eq!(find("todo-only")["todoIds"], serde_json::json!(["t-only"]));
+    assert_unchanged(&file, b"hello");
+}

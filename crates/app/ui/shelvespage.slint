@@ -8,8 +8,6 @@ import { Btn, Chip, Field, Ink } from "widgets.slint";
 export struct ShelfGroupRow {
     name: string,
     count: int,
-    // 关联待办的标题，多条用「、」连起来。没有可显示的标题时为空。
-    todo: string,
     // 分组多选里这一行是否勾上。
     checked: bool,
 }
@@ -37,20 +35,6 @@ export struct ShelfMenuRow {
     danger: bool,
 }
 
-// 选中分组关联的一条待办。
-export struct ShelfLinkRow {
-    title: string,
-    // 找得到这条待办。找不到时 title 为空。
-    found: bool,
-    completed: bool,
-    in-trash: bool,
-}
-
-export struct ShelfTodoRow {
-    title: string,
-    list: string,
-}
-
 export global ShelvesPageData {
     in property <[ShelfGroupRow]> groups;
     in property <int> selected-group: -1;
@@ -61,17 +45,9 @@ export global ShelvesPageData {
     in property <string> group-name;
     // 换了分组或需要把输入框还原时加一。
     in property <int> group-version;
-    // 选中分组关联的待办，按关联的先后，包括找不到的。
-    in property <[ShelfLinkRow]> links;
-    // 悬浮窗里「关联待办」区域是否展开。默认收起，不记住。
-    in-out property <bool> links-open: false;
     in property <bool> can-up;
     in property <bool> can-down;
     in-out property <bool> confirm-delete;
-    in-out property <bool> picker-open;
-    in property <[ShelfTodoRow]> choices;
-    // 关键字输入框清空时加一。
-    in property <int> picker-reset;
     // 列表里完整露出或部分露出的第一行和行数。
     in-out property <int> first-visible;
     in-out property <int> visible-count;
@@ -87,16 +63,6 @@ export global ShelvesPageData {
     callback open-ref();
     callback open-ref-folder();
     callback remove-ref();
-    callback open-picker();
-    callback close-picker();
-    callback filter-todos(string);
-    callback pick-todo(int);
-    // 解除对第 index 条待办的关联。
-    callback unlink-todo(int);
-    // 悬浮窗：勾选完成第 index 条关联待办。
-    callback complete-todo(int);
-    // 悬浮窗：打开面板并定位第 index 条关联待办。
-    callback open-todo(int);
     callback ref-press(int, length, length);
     callback ref-move(int, length, length);
     callback ref-release();
@@ -207,106 +173,6 @@ export global ShelvesPageData {
     callback select-all-refs();
     callback clear-refs();
     callback cancel-remove-refs();
-}
-
-// 关联待办的搜索框：输入关键字筛选，点击一条即关联。
-component TodoPicker inherits Rectangle {
-    in property <Ink> c;
-    in property <bool> dark;
-
-    background: dark ? #2b2b2b : #fafafa;
-
-    init => {
-        picker-field.focus-field();
-    }
-
-    TouchArea { }
-
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-
-        HorizontalLayout {
-            height: 30px;
-            spacing: 8px;
-
-            picker-field := Field {
-                name: "搜索待办";
-                source-text: "";
-                reset: ShelvesPageData.picker-reset;
-                c: root.c;
-                edited(text) => {
-                    ShelvesPageData.filter-todos(text);
-                }
-                composing(active) => {
-                    ShelvesPageData.composing = active;
-                }
-                escape => {
-                    ShelvesPageData.close-picker();
-                }
-            }
-
-            Btn {
-                text: "取消";
-                c: root.c;
-                clicked => {
-                    ShelvesPageData.close-picker();
-                }
-            }
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-
-            if ShelvesPageData.choices.length == 0: Text {
-                x: 4px;
-                y: 4px;
-                text: "没有待办";
-                color: c.secondary;
-                font-size: 14px;
-            }
-
-            ListView {
-                visible: ShelvesPageData.choices.length > 0;
-
-                for choice[index] in ShelvesPageData.choices: Rectangle {
-                    height: 40px;
-
-                    Rectangle {
-                        width: parent.width;
-                        border-radius: 6px;
-                        background: choice-touch.has-hover ? c.hover : transparent;
-                    }
-
-                    choice-touch := TouchArea {
-                        clicked => {
-                            ShelvesPageData.pick-todo(index);
-                        }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 8px;
-
-                        Text {
-                            horizontal-stretch: 1;
-                            text: choice.title;
-                            color: c.ink;
-                            font-size: 14px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        Chip {
-                            text: choice.list;
-                            tone: c.secondary;
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 // 选中分组的取用格。面板的收纳页和收纳悬浮窗共用。可见范围按格子的行来算。
@@ -515,7 +381,7 @@ export component ShelvesPage inherits Rectangle {
     property <length> menu-draw-x: min(max(8px, ShelvesPageData.menu-x), max(8px, self.width - menu-width - 8px));
     property <length> menu-draw-y: ShelvesPageData.menu-y + menu-block + 8px > self.height && ShelvesPageData.menu-y > menu-block ? max(8px, ShelvesPageData.menu-y - menu-block) : min(ShelvesPageData.menu-y, max(8px, self.height - menu-block - 8px));
     property <int> menu-hover: -1;
-    property <[int]> group-actions: [0, 1, 2, 3, 4, 5];
+    property <[int]> group-actions: [0, 1, 2, 3, 4];
     property <length> group-menu-x: 0px;
     property <length> group-menu-y: 0px;
     property <length> geometry-tick: select-row.y + select-btn.y + select-btn.width + select-btn.height + list-host.y + list-host.height + action-bar.y + action-bar.height + new-group.y + delete-btn.x + delete-btn.y + delete-btn.width + delete-btn.height + group-list.y + group-list.height + group-list.content-y + ShelvesPageData.selected-group * 1px + ShelvesPageData.group-selected-count * 1px + ShelvesPageData.ref-count * 1px + ShelvesPageData.geometry-refresh * 1px + (ShelvesPageData.selecting ? 1px : 0px) + (ShelvesPageData.confirm-groups ? 1px : 0px) + (ShelvesPageData.confirm-refs ? 1px : 0px) + (ShelvesPageData.menu-open ? 1px : 0px);
@@ -554,8 +420,7 @@ export component ShelvesPage inherits Rectangle {
         if index == 0 { return "重命名"; }
         if index == 1 { return "上移"; }
         if index == 2 { return "下移"; }
-        if index == 3 { return "关联待办"; }
-        if index == 4 { return "悬浮"; }
+        if index == 3 { return "悬浮"; }
         return "删除分组";
     }
 
@@ -580,10 +445,8 @@ export component ShelvesPage inherits Rectangle {
         } else if index == 2 && ShelvesPageData.can-down {
             ShelvesPageData.move-group(false);
         } else if index == 3 {
-            ShelvesPageData.open-picker();
-        } else if index == 4 {
             ShelvesPageData.float-group();
-        } else if index == 5 {
+        } else if index == 4 {
             ShelvesPageData.confirm-delete = true;
         }
     }
@@ -676,7 +539,7 @@ export component ShelvesPage inherits Rectangle {
                             property <bool> is-drop: index == ShelvesPageData.drop-group;
                             property <bool> is-checked: root.multi && group.checked;
 
-                            height: group.todo != "" ? 56px : 40px;
+                            height: 40px;
 
                             Rectangle {
                                 width: parent.width;
@@ -751,13 +614,6 @@ export component ShelvesPage inherits Rectangle {
                                         font-size: 12px;
                                         vertical-alignment: center;
                                     }
-                                }
-
-                                if group.todo != "": Text {
-                                    text: group.todo;
-                                    color: c.tertiary;
-                                    font-size: 12px;
-                                    overflow: elide;
                                 }
                             }
                         }
@@ -1000,53 +856,6 @@ export component ShelvesPage inherits Rectangle {
                     }
                 }
 
-                if ShelvesPageData.links.length > 0: Rectangle {
-                    height: min(ShelvesPageData.links.length, 3) * 30px;
-
-                    ListView {
-                        width: parent.width;
-                        height: parent.height;
-
-                        for link[index] in ShelvesPageData.links: Rectangle {
-                            height: 30px;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-
-                                Path {
-                                    y: 8px;
-                                    width: 14px;
-                                    height: 14px;
-                                    viewbox-width: 16;
-                                    viewbox-height: 16;
-                                    fill: transparent;
-                                    stroke: c.secondary;
-                                    stroke-width: 1.4px;
-                                    commands: "M8 2.9a5.1 5.1 0 1 0 0.01 0z M5.4 8.2l1.8 1.8 3.5-3.7";
-                                }
-
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: link.found ? link.title : "找不到这条待办";
-                                    color: link.found ? c.secondary : c.tertiary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                Btn {
-                                    text: "解除关联";
-                                    c: root.c;
-                                    height: 26px;
-                                    clicked => {
-                                        ShelvesPageData.unlink-todo(index);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 refs-host := Rectangle {
                     vertical-stretch: 1;
                     property <length> geom-tick: self.y + self.width + self.height + ShelvesPageData.geometry-refresh * 1px + ShelvesPageData.refs.length * 1px;
@@ -1176,14 +985,6 @@ export component ShelvesPage inherits Rectangle {
                     }
                 }
             }
-
-            if ShelvesPageData.picker-open: TodoPicker {
-                x: 0px;
-                width: parent.width;
-                height: parent.height;
-                c: root.c;
-                dark: root.dark;
-            }
         }
 
         if menu-shown: TouchArea {
@@ -1262,7 +1063,7 @@ export component ShelvesPage inherits Rectangle {
             x: root.group-menu-x;
             y: root.group-menu-y;
             width: 168px;
-            height: 8px + 6 * 32px;
+            height: 8px + 5 * 32px;
             border-radius: 8px;
             background: c.field;
             border-width: 1px;
@@ -1283,7 +1084,7 @@ export component ShelvesPage inherits Rectangle {
                     width: parent.width - 20px;
                     height: parent.height;
                     text: root.group-label(index);
-                    color: !root.group-enabled(index) ? c.tertiary : index == 5 ? c.critical : c.ink;
+                    color: !root.group-enabled(index) ? c.tertiary : index == 4 ? c.critical : c.ink;
                     font-size: 13px;
                     vertical-alignment: center;
                     overflow: elide;

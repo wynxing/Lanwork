@@ -333,7 +333,6 @@ fn shelf_group(name: &str) -> ShelfGroupRow {
     ShelfGroupRow {
         name: name.into(),
         count: 3,
-        todo: slint::SharedString::default(),
         checked: false,
     }
 }

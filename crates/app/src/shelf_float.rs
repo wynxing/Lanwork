@@ -1,7 +1,7 @@
 //! 收纳分组的悬浮窗：只显示该分组条目的独立窗口，使用时创建，关闭时释放。
 //!
 //! 同一分组已经有悬浮窗时只聚焦它，不把已经收起的细条展开。窗口始终在最上层。
-//! 拖动条、关闭、来源行和贴边在共用外壳里。这里只接分组条目、拖入拖出和关联待办。
+//! 拖动条、关闭、来源行和贴边在共用外壳里。这里只接分组条目与拖入拖出。
 //! 每个分组记住自己的展开位置、大小和贴边：写进分组文件的 `floatWindow` 和 `floatDock`。
 //! 贴边对得上当前屏幕时按细条或展开的位置打开；对不上时丢掉贴边。
 //! 不贴边时，拖动、改大小、按记住的位置打开，以及内容把窗口撑大，整扇都留在所在显示器的工作区里。
@@ -9,8 +9,7 @@
 //!
 //! 条目列表逻辑在 `shelf_refs`，和面板的收纳页共用。每个窗口单独登记 OLE 放下目标（`shelf_dnd`），
 //! 关闭时先撤销登记再隐藏。网站图标与面板共用同一份缓存和后台任务，失败时图标位留空。
-//! 窗口上方有一个可折叠的「关联待办」，默认收起：列出分组关联的待办，
-//! 可以勾选完成（`TodoCommands::complete_item`），点标题打开面板并定位。版式在 `ui/shelffloat.slint`。
+//! 来源行下面直接是条目，不再显示待办关联区。版式在 `ui/shelffloat.slint`。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,14 +21,12 @@ use std::time::Duration;
 use lanwork_core::dispatch::{IconCache, RgbaImage};
 use lanwork_core::notes::NoteCommands;
 use lanwork_core::panel::{
-    DropEffect, DropZone, FLOAT_HEIGHT, FLOAT_WIDTH, Flip, LinkedTodo, NoteRefStatus, PanelTarget,
-    PxBox, ShelfLine, StackPage, float_default_origin, linked_todos, shelf_lines_with_notes,
-    shelf_source,
+    DropEffect, DropZone, FLOAT_HEIGHT, FLOAT_WIDTH, Flip, NoteRefStatus, PanelTarget, PxBox,
+    ShelfLine, StackPage, float_default_origin, shelf_lines_with_notes, shelf_source,
 };
 use lanwork_core::shell::{Backdrop, WorkArea, solid_rgb, to_physical};
 use lanwork_core::shelves::{IncomingRef, IncomingWeb, ShelfCommands, ShelfError};
 use lanwork_core::storage::Store;
-use lanwork_core::todos::TodoCommands;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle, SharedString};
 
@@ -37,8 +34,7 @@ use crate::float_dock::{self, Motion, SavedFloat};
 use crate::shelf_dnd::{DragOutcome, DropState, IncomingDrop, Registration, register};
 use crate::shelf_refs::{
     InlineDrag, Moved, ProbeResult, RefsView, drag_error, drag_now, parent_folder, prepare_drop,
-    push_links, release_grab, schedule_drag, skipped_message, spawn_launch, spawn_open_url,
-    spawn_probe,
+    release_grab, schedule_drag, skipped_message, spawn_launch, spawn_open_url, spawn_probe,
 };
 use crate::web_icons::{self, WebIcons};
 use crate::{ShelfFloat, ShelvesPageData, bar_win};
@@ -47,8 +43,6 @@ struct FloatWindow {
     ui: ShelfFloat,
     group_id: String,
     lines: Vec<ShelfLine>,
-    todo_ids: Vec<String>,
-    links: Vec<LinkedTodo>,
     view: RefsView,
     drop_state: Arc<DropState>,
     registration: Option<Registration>,
@@ -78,7 +72,6 @@ struct FloatWindow {
 struct Floats {
     shelves: ShelfCommands,
     notes: Option<NoteCommands>,
-    todos: TodoCommands,
     icons: Arc<Mutex<IconCache>>,
     web_icons: Arc<WebIcons>,
     store: Store,
@@ -96,7 +89,6 @@ thread_local! {
 pub(crate) fn install(
     shelves: ShelfCommands,
     notes: Option<NoteCommands>,
-    todos: TodoCommands,
     icons: Arc<Mutex<IconCache>>,
     store: Store,
 ) {
@@ -105,7 +97,6 @@ pub(crate) fn install(
         *cell.borrow_mut() = Some(Floats {
             shelves,
             notes,
-            todos,
             icons,
             web_icons: web_icons::shared(),
             store,
@@ -134,7 +125,6 @@ fn with_floats(action: impl FnOnce(&mut Floats) + 'static) {
 struct Ctx<'a> {
     shelves: &'a ShelfCommands,
     notes: Option<&'a NoteCommands>,
-    todos: &'a TodoCommands,
     icons: &'a Arc<Mutex<IconCache>>,
     web_icons: &'a Arc<WebIcons>,
     store: &'a Store,
@@ -274,7 +264,6 @@ pub(crate) fn on_changed() {
         let ctx = Ctx {
             shelves: &floats.shelves,
             notes: floats.notes.as_ref(),
-            todos: &floats.todos,
             icons: &floats.icons,
             web_icons: &floats.web_icons,
             store: &floats.store,
@@ -282,15 +271,6 @@ pub(crate) fn on_changed() {
         };
         for window in floats.windows.values_mut().filter(|window| !window.closed) {
             window.reload(&ctx, true);
-        }
-    });
-}
-
-/// 待办有变更消息时调用：已经打开的悬浮窗重读自己关联的待办（标题、完成状态）。
-pub(crate) fn on_todos_changed() {
-    with_floats(|floats| {
-        for window in floats.windows.values_mut().filter(|window| !window.closed) {
-            window.refresh_links(&floats.todos, &floats.store);
         }
     });
 }
@@ -322,7 +302,6 @@ impl Floats {
             let ctx = Ctx {
                 shelves: &self.shelves,
                 notes: self.notes.as_ref(),
-                todos: &self.todos,
                 icons: &self.icons,
                 web_icons: &self.web_icons,
                 store: &self.store,
@@ -451,8 +430,6 @@ impl Floats {
             ui,
             group_id: group_id.to_owned(),
             lines: shelf_lines_with_notes(&shelf, self.notes.as_ref()),
-            todo_ids: shelf.todo_ids,
-            links: Vec::new(),
             view: RefsView::new(),
             drop_state: Arc::new(DropState::default()),
             registration: None,
@@ -477,7 +454,6 @@ impl Floats {
             .set_refs(slint::ModelRc::from(window.view.model()));
         window.ui.global::<ShelvesPageData>().set_selected_ref(-1);
         window.push();
-        window.refresh_links(&self.todos, &self.store);
         self.windows.insert(group_id.to_owned(), window);
         admit(&self.shelves, &self.store, group_id);
         notify_opened(group_id);
@@ -597,14 +573,6 @@ fn wire(ui: &ShelfFloat, group_id: &str) {
     data.on_remove_ref({
         let id = id.clone();
         move || with_window(&id, |window, ctx| window.remove_ref(ctx))
-    });
-    data.on_complete_todo({
-        let id = id.clone();
-        move |index| with_window(&id, move |window, ctx| window.complete_todo(ctx, index))
-    });
-    data.on_open_todo({
-        let id = id.clone();
-        move |index| with_window(&id, move |window, _| window.open_todo(index))
     });
     data.on_ref_release({
         let id = id.clone();
@@ -992,13 +960,11 @@ impl FloatWindow {
                 self.ui
                     .set_source(shelf_source(Some(shelf.name.as_str())).into());
                 self.lines = shelf_lines_with_notes(&shelf, ctx.notes);
-                self.todo_ids = shelf.todo_ids;
                 self.clear_error();
             }
             Err(ShelfError::NotFound { .. }) => {
                 self.ui.set_source(shelf_source(None).into());
                 self.lines = Vec::new();
-                self.todo_ids = Vec::new();
                 self.view.clear();
             }
             Err(err) => {
@@ -1008,54 +974,7 @@ impl FloatWindow {
         }
         self.view.keep_selected(&self.lines);
         self.push();
-        self.refresh_links(ctx.todos, ctx.store);
         self.refresh_visible(ctx, force);
-    }
-
-    /// 按待办现在的状态重排「关联待办」列表。读不到待办时列表按「找不到」显示，并记日志。
-    fn refresh_links(&mut self, todos: &TodoCommands, store: &Store) {
-        let lists = todos.lists().unwrap_or_else(|err| {
-            store.log_warn(&format!("收纳悬浮窗读不到待办：{err}"));
-            Vec::new()
-        });
-        self.links = linked_todos(&self.todo_ids, &lists);
-        push_links(&self.links, &self.ui.global::<ShelvesPageData>());
-    }
-
-    /// 勾选完成一条关联待办，走待办现有的完成逻辑（含重复待办）。已完成或在回收站的不处理：
-    /// 悬浮窗里能不能取消完成，产品规格没有写。
-    fn complete_todo(&mut self, ctx: &Ctx<'_>, index: i32) {
-        let Some(link) = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.links.get(index))
-        else {
-            return;
-        };
-        if !link.found || link.completed || link.in_trash {
-            return;
-        }
-        match ctx.todos.complete_item(&link.id) {
-            Ok(()) => {
-                self.clear_error();
-                self.refresh_links(ctx.todos, ctx.store);
-            }
-            Err(err) => self.fail(&err.to_string()),
-        }
-    }
-
-    /// 点标题：打开面板，切到待办并定位这一条。
-    fn open_todo(&self, index: i32) {
-        let Some(link) = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.links.get(index))
-        else {
-            return;
-        };
-        if link.found {
-            crate::panel::open_target(PanelTarget::Todo {
-                item_id: link.id.clone(),
-            });
-        }
     }
 
     fn refresh_visible(&mut self, ctx: &Ctx<'_>, force: bool) {

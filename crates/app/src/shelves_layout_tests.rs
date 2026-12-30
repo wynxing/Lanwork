@@ -22,7 +22,6 @@ fn group(name: &str, checked: bool) -> ShelfGroupRow {
     ShelfGroupRow {
         name: name.into(),
         count: 2,
-        todo: SharedString::default(),
         checked,
     }
 }
@@ -426,4 +425,381 @@ fn page_escape_closes_the_menu_before_rename_and_keeps_composition() {
     assert!(!data.get_confirm_delete(), "单组确认只撤回");
     assert_eq!(deleted.get(), 0, "不触发删除");
     assert_eq!(escapes.get(), 0, "面板还在");
+}
+
+#[test]
+fn group_menu_indexes_shift_cleanly_after_retiring_todo_link_entry() {
+    let ui = open();
+    let data = ui.global::<ShelvesPageData>();
+    let floated = Rc::new(Cell::new(0));
+    let deleted = Rc::new(Cell::new(0));
+    {
+        let floated = Rc::clone(&floated);
+        data.on_float_group(move || floated.set(floated.get() + 1));
+        let deleted = Rc::clone(&deleted);
+        data.on_delete_group(move || deleted.set(deleted.get() + 1));
+    }
+
+    // ⋯ 菜单顺序：0 重命名、1 上移、2 下移、3 悬浮、4 删除分组。
+    let open_more = || {
+        click(
+            &ui,
+            data.get_more_x() + data.get_more_w() / 2.0,
+            data.get_more_y() + data.get_more_h() / 2.0,
+        );
+    };
+    let menu_x = data.get_more_x() + data.get_more_w() - 168.0 + 40.0;
+    let menu_item_y =
+        |index: f32| data.get_more_y() + data.get_more_h() + 4.0 + 4.0 + index * 32.0 + 16.0;
+
+    open_more();
+    click(&ui, menu_x, menu_item_y(3.0));
+    assert_eq!(floated.get(), 1, "索引 3 现在是「悬浮」而不是「关联待办」");
+    assert!(!data.get_confirm_delete());
+
+    open_more();
+    click(&ui, menu_x, menu_item_y(4.0));
+    assert!(
+        data.get_confirm_delete(),
+        "索引 4 现在是「删除分组」并进入确认"
+    );
+    assert_eq!(deleted.get(), 0, "进入确认不立即删除");
+
+    // 确认高度已收缩为 5 项，点原第 6 项位置不再触发删除或重开菜单误触。
+    data.set_confirm_delete(false);
+    open_more();
+    click(&ui, menu_x, menu_item_y(5.0));
+    assert!(!data.get_confirm_delete(), "原索引 5 已不存在");
+    assert_eq!(deleted.get(), 0);
+
+    let page_src = include_str!("../ui/shelvespage.slint");
+    for retired in [
+        "TodoPicker",
+        "ShelfLinkRow",
+        "ShelfTodoRow",
+        "links-open",
+        "picker-open",
+        "unlink-todo",
+        "complete-todo",
+        "open-todo",
+        "关联待办",
+        "解除关联",
+    ] {
+        assert!(
+            !page_src.contains(retired),
+            "shelvespage.slint 不应再包含已退役的 {retired}"
+        );
+    }
+}
+
+#[test]
+fn group_hit_testing_matches_uniform_40px_rows() {
+    use lanwork_core::panel::{ListViewport, group_row_height, hit_row};
+    let ui = open();
+    let data = ui.global::<ShelvesPageData>();
+    let view = ListViewport {
+        x: data.get_groups_x(),
+        y: data.get_groups_y(),
+        width: data.get_groups_w(),
+        height: data.get_groups_h(),
+        content_y: data.get_groups_content_y(),
+    };
+    let row_h = group_row_height(false);
+    assert_eq!(row_h, GROUP_ROW);
+    let heights = [row_h, row_h, row_h];
+    assert_eq!(
+        hit_row(view, &heights, view.x + 12.0, view.y + 20.0),
+        Some(0)
+    );
+    assert_eq!(
+        hit_row(view, &heights, view.x + 12.0, view.y + 60.0),
+        Some(1)
+    );
+    assert_eq!(
+        hit_row(view, &heights, view.x + 12.0, view.y + 100.0),
+        Some(2)
+    );
+}
+
+fn write_ppm(
+    path: &str,
+    w: usize,
+    h: usize,
+    buffer: &[slint::platform::software_renderer::PremultipliedRgbaColor],
+) {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).expect("ppm");
+    write!(file, "P6\n{w} {h}\n255\n").expect("header");
+    for pixel in buffer {
+        file.write_all(&[pixel.red, pixel.green, pixel.blue])
+            .expect("pixel");
+    }
+}
+
+fn render_ppm(
+    window: &Rc<MinimalSoftwareWindow>,
+    ui: &impl ComponentHandle,
+    path: &str,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+) {
+    use slint::platform::software_renderer::PremultipliedRgbaColor;
+
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.set_size(slint::PhysicalSize::new(phys_w, phys_h));
+    ui.window()
+        .set_size(slint::PhysicalSize::new(phys_w, phys_h));
+    slint::platform::update_timers_and_animations();
+    window.request_redraw();
+    let w = phys_w as usize;
+    let h = phys_h as usize;
+    let drawn = window.draw_if_needed(|renderer| {
+        let mut buffer = vec![PremultipliedRgbaColor::default(); w * h];
+        renderer.render(&mut buffer, w);
+        write_ppm(path, w, h, &buffer);
+    });
+    assert!(drawn, "frame {path} should render");
+}
+
+/// 生成 #211 收纳面板与悬浮窗静态渲染截图（PPM）。默认忽略，避免常规测试写盘。
+/// `LANWORK_211_SHELF_SHOTS=/tmp/lanwork-211-shelf-shots cargo test -p lanwork --bin lanwork shelves_layout_tests::shelf_retire_shots -- --ignored --exact`
+#[test]
+#[ignore]
+fn shelf_retire_shots() {
+    let dir = std::env::var("LANWORK_211_SHELF_SHOTS")
+        .unwrap_or_else(|_| "/tmp/lanwork-211-shelf-shots".into());
+    std::fs::create_dir_all(&dir).expect("shot dir");
+
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let _ = slint::platform::set_platform(Box::new(Headless(Rc::clone(&window))));
+
+    let setup_panel = |dark: bool, menu_open: bool, selected_path: &str| {
+        let ui = Panel::new().expect("panel");
+        ui.set_dark(dark);
+        ui.set_solid_color(if dark {
+            slint::Color::from_rgb_u8(0x1c, 0x19, 0x16)
+        } else {
+            slint::Color::from_rgb_u8(0xfb, 0xf6, 0xee)
+        });
+        ui.set_tab(2);
+        ui.set_tab_titles(ModelRc::new(VecModel::from(vec![
+            "待办".into(),
+            "便签".into(),
+            "收纳".into(),
+            "应用".into(),
+            "设置".into(),
+        ])));
+        let data = ui.global::<ShelvesPageData>();
+        data.set_groups(ModelRc::new(VecModel::from(vec![
+            ShelfGroupRow {
+                name: "工作资料".into(),
+                count: 4,
+                checked: false,
+            },
+            ShelfGroupRow {
+                name: "混合旧组".into(),
+                count: 2,
+                checked: false,
+            },
+            ShelfGroupRow {
+                name: "仅待办历史组".into(),
+                count: 0,
+                checked: false,
+            },
+        ])));
+        data.set_selected_group(0);
+        data.set_group_name("工作资料".into());
+        data.set_can_up(false);
+        data.set_can_down(true);
+        data.set_refs(ModelRc::new(VecModel::from(vec![
+            ShelfRefRow {
+                name: "项目说明.md".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: false,
+                folder: false,
+                note: false,
+                badge: SharedString::default(),
+                selected: true,
+            },
+            ShelfRefRow {
+                name: "设计文档".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: false,
+                folder: true,
+                note: false,
+                badge: SharedString::default(),
+                selected: false,
+            },
+            ShelfRefRow {
+                name: "Lanwork 规格".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: true,
+                folder: false,
+                note: false,
+                badge: SharedString::default(),
+                selected: false,
+            },
+            ShelfRefRow {
+                name: "会议纪要".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: false,
+                folder: false,
+                note: true,
+                badge: "便签".into(),
+                selected: false,
+            },
+        ])));
+        data.set_selected_ref(0);
+        data.set_ref_count(1);
+        data.set_can_open_folder(true);
+        data.set_selected_path(selected_path.into());
+        data.set_group_menu_open(false);
+        ui.show().expect("show");
+        if menu_open {
+            slint::platform::update_timers_and_animations();
+            refresh(&data);
+            click(
+                &ui,
+                data.get_more_x() + data.get_more_w() / 2.0,
+                data.get_more_y() + data.get_more_h() / 2.0,
+            );
+        }
+        ui
+    };
+
+    let panel_light = setup_panel(false, false, r"C:\Lanwork\项目说明.md");
+    render_ppm(
+        &window,
+        &panel_light,
+        &format!("{dir}/shelf-panel-light.ppm"),
+        760,
+        560,
+        1.0,
+    );
+
+    let panel_dark = setup_panel(true, false, r"C:\Lanwork\项目说明.md");
+    render_ppm(
+        &window,
+        &panel_dark,
+        &format!("{dir}/shelf-panel-dark.ppm"),
+        760,
+        560,
+        1.0,
+    );
+
+    let panel_menu = setup_panel(false, true, r"C:\Lanwork\项目说明.md");
+    render_ppm(
+        &window,
+        &panel_menu,
+        &format!("{dir}/shelf-panel-menu-light.ppm"),
+        760,
+        560,
+        1.0,
+    );
+
+    let panel_narrow = setup_panel(false, false, r"C:\Lanwork\项目说明.md");
+    render_ppm(
+        &window,
+        &panel_narrow,
+        &format!("{dir}/shelf-panel-narrow-light.ppm"),
+        634,
+        440,
+        1.0,
+    );
+
+    let panel_hidpi = setup_panel(true, false, r"C:\Lanwork\项目说明.md");
+    render_ppm(
+        &window,
+        &panel_hidpi,
+        &format!("{dir}/shelf-panel-hidpi-150-dark.ppm"),
+        1140,
+        840,
+        1.5,
+    );
+
+    let setup_float = |dark: bool, selected: bool| {
+        let ui = crate::ShelfFloat::new().expect("shelf float");
+        ui.set_dark(dark);
+        ui.set_acrylic(false);
+        ui.set_solid_color(if dark {
+            slint::Color::from_rgb_u8(0x1c, 0x19, 0x16)
+        } else {
+            slint::Color::from_rgb_u8(0xfb, 0xf6, 0xee)
+        });
+        ui.set_source("收纳 · 工作资料".into());
+        let data = ui.global::<ShelvesPageData>();
+        data.set_refs(ModelRc::new(VecModel::from(vec![
+            ShelfRefRow {
+                name: "项目说明.md".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: false,
+                folder: false,
+                note: false,
+                badge: SharedString::default(),
+                selected,
+            },
+            ShelfRefRow {
+                name: "会议纪要".into(),
+                icon: slint::Image::default(),
+                has_icon: false,
+                missing: false,
+                web: false,
+                folder: false,
+                note: true,
+                badge: "便签".into(),
+                selected: false,
+            },
+        ])));
+        data.set_selected_ref(if selected { 0 } else { -1 });
+        data.set_selected_path(if selected {
+            r"C:\Lanwork\项目说明.md".into()
+        } else {
+            SharedString::default()
+        });
+        ui.show().expect("show");
+        ui
+    };
+
+    let float_light = setup_float(false, false);
+    render_ppm(
+        &window,
+        &float_light,
+        &format!("{dir}/shelf-float-light.ppm"),
+        320,
+        360,
+        1.0,
+    );
+
+    let float_dark = setup_float(true, true);
+    render_ppm(
+        &window,
+        &float_dark,
+        &format!("{dir}/shelf-float-dark-selected.ppm"),
+        320,
+        360,
+        1.0,
+    );
+
+    let float_hidpi = setup_float(false, true);
+    render_ppm(
+        &window,
+        &float_hidpi,
+        &format!("{dir}/shelf-float-hidpi-150-light.ppm"),
+        480,
+        540,
+        1.5,
+    );
 }
