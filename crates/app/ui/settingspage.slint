@@ -495,7 +495,7 @@ component DataPage inherits Rectangle {
         }
     }
 
-    property <bool> import-result-on: !SettingsPageData.import-confirming && SettingsPageData.import-result-lines.length > 0;
+    property <bool> import-result-on: SettingsPageData.import-result-lines.length > 0;
     changed import-result-on => {
         if !import-result-on {
             SettingsPageData.import-result-box = root.hidden-box();
@@ -643,6 +643,40 @@ component DataPage inherits Rectangle {
             }
         }
 
+        // 按「本机保留/恢复与跳过」「收纳与隔离风险」「回滚包相对位置」分行，普通信息用常规文字色，异常/风险用警示色。
+        // 紧贴导入/确认行下方，确保确认态下保留预览时发生可重试失败也能立即可见，不与预览层重叠也不重复报错。
+        if SettingsPageData.import-result-lines.length > 0: import-result-scroll := Flickable {
+            height: min(176px, import-result-col.preferred-height);
+            content-width: self.width;
+            content-height: import-result-col.preferred-height;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-result-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            import-result-col := VerticalLayout {
+                width: import-result-scroll.width;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 3px;
+
+                for line in SettingsPageData.import-result-lines: Rectangle {
+                    height: res-line-text.preferred-height;
+
+                    res-line-text := Text {
+                        x: 0px;
+                        width: parent.width;
+                        text: line.text;
+                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
+                        font-size: line.heading ? 13px : 12px;
+                        font-weight: line.heading ? 600 : 400;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
         // 工具权限与历史待办/收纳预览。长内容自动换行，超出高度时在这块里滚动。
         if SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0: import-tools := Flickable {
             height: min(176px, import-lines-col.preferred-height);
@@ -666,39 +700,6 @@ component DataPage inherits Rectangle {
                     line-text := Text {
                         x: line.heading ? 0px : 12px;
                         width: parent.width - (line.heading ? 0px : 12px);
-                        text: line.text;
-                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
-                        font-size: line.heading ? 13px : 12px;
-                        font-weight: line.heading ? 600 : 400;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-        }
-
-        // 按「本机保留/恢复与跳过」「收纳与隔离风险」「回滚包相对位置」分行，普通信息用常规文字色，异常/风险用警示色。
-        if !SettingsPageData.import-confirming && SettingsPageData.import-result-lines.length > 0: import-result-scroll := Flickable {
-            height: min(176px, import-result-col.preferred-height);
-            content-width: self.width;
-            content-height: import-result-col.preferred-height;
-
-            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
-            changed geom => {
-                SettingsPageData.import-result-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
-            }
-
-            import-result-col := VerticalLayout {
-                width: import-result-scroll.width;
-                padding-top: 4px;
-                padding-bottom: 6px;
-                spacing: 3px;
-
-                for line in SettingsPageData.import-result-lines: Rectangle {
-                    height: res-line-text.preferred-height;
-
-                    res-line-text := Text {
-                        x: 0px;
-                        width: parent.width;
                         text: line.text;
                         color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
                         font-size: line.heading ? 13px : 12px;

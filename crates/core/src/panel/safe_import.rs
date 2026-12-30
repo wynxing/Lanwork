@@ -211,13 +211,14 @@ impl SafeImportState {
         true
     }
 
-    /// 开始确认执行；返回 `(seq, path, data_dir, confirmation)` 供后台线程调用。
+    /// 开始确认执行；先清除上一轮过时告警并返回 `(seq, path, data_dir, confirmation)` 供后台线程调用。
     /// 若无待确认凭据则返回 `None`（绝不误报成功）。
     pub fn begin_confirm(
         &mut self,
     ) -> Option<(u64, PathBuf, PathBuf, LegacySafeImportConfirmation)> {
         let pending = self.pending.as_ref()?.clone();
         self.seq = self.seq.wrapping_add(1);
+        self.clear_result();
         Some((
             self.seq,
             pending.path,
@@ -1545,6 +1546,163 @@ mod tests {
                 .lines
                 .iter()
                 .any(|l| l.warning && l.text == "未生效：自定义应用重载失败")
+        );
+    }
+
+    #[test]
+    fn retryable_confirm_error_clears_on_retry_updates_and_clears_on_cancel_or_stale() {
+        let temp = TempDir::new();
+        let dir_a = temp.0.join("data-a");
+        let store = Store::open(StorePaths {
+            data_dir: dir_a.clone(),
+            cache_dir: temp.0.join("cache"),
+            user_profile: temp.0.join("profile"),
+            local_app_data: temp.0.join("local"),
+        })
+        .unwrap();
+        let backup = BackupCommands::open(store);
+        let pkg = temp.0.join("copy.zip");
+        backup.export(&pkg, 1000).unwrap();
+        let confirmation = backup.prepare_import_preserving_legacy_todos(&pkg).unwrap();
+
+        let mut state = SafeImportState::default();
+        let pseq = state.begin_prepare();
+        assert!(state.finish_prepare(
+            pseq,
+            dir_a.clone(),
+            &dir_a,
+            pkg.clone(),
+            Ok(confirmation.clone())
+        ));
+        assert!(state.is_confirming());
+
+        // 1. 可重试的写前失败：保留预览与待确认凭据，同时写入脱敏告警行。
+        let (c1, _, cdir1, _) = state.begin_confirm().unwrap();
+        let read_err = SafeImportError::from_backup_error(
+            &BackupError::Io {
+                path: pkg.clone(),
+                action: "无法读取",
+            },
+            &dir_a,
+        );
+        assert_eq!(
+            state.finish_confirm(c1, cdir1, &dir_a, Err(read_err), None),
+            SafeImportConfirmOutcome::Rejected {
+                stale_preview: false,
+                local_changed: false,
+            }
+        );
+        let v1 = state.view();
+        assert!(v1.confirming);
+        assert!(!v1.lines.is_empty());
+        assert_eq!(v1.status, "导入失败");
+        assert!(v1.result_error);
+        assert_eq!(v1.result_lines.len(), 1);
+        assert!(v1.result_lines[0].warning);
+        assert_eq!(v1.result_lines[0].text, "无法读取：copy.zip");
+
+        // 2. 重试 begin_confirm() 立即清除上一轮过时告警，且保留预览与待确认凭据。
+        let (c2, _, _, _) = state.begin_confirm().unwrap();
+        let v_retry = state.view();
+        assert!(v_retry.confirming);
+        assert!(!v_retry.lines.is_empty());
+        assert_eq!(v_retry.status, "");
+        assert_eq!(v_retry.result, "");
+        assert!(v_retry.result_lines.is_empty());
+        assert!(!v_retry.result_error);
+
+        // 3. 再次失败（线程启动失败）只显示最新原因，不拼接上一轮错误。
+        assert!(state.fail_confirm_spawn(c2, "不能开始导入，可重试或取消"));
+        let v2 = state.view();
+        assert!(v2.confirming);
+        assert_eq!(v2.result_lines.len(), 1);
+        assert_eq!(v2.result_lines[0].text, "不能开始导入，可重试或取消");
+
+        // 4. 取消后同时清除预览、凭据与旧告警。
+        state.cancel();
+        let v_cancel = state.view();
+        assert!(!v_cancel.confirming);
+        assert!(v_cancel.lines.is_empty());
+        assert_eq!(v_cancel.status, "");
+        assert!(v_cancel.result_lines.is_empty());
+        assert!(!v_cancel.result_error);
+
+        // 5. 重新预览后：可重试失败 -> 重试 -> 旧包被换，必须清除待确认凭据并要求重新预览。
+        let pseq2 = state.begin_prepare();
+        assert!(state.finish_prepare(
+            pseq2,
+            dir_a.clone(),
+            &dir_a,
+            pkg.clone(),
+            Ok(confirmation.clone())
+        ));
+        let (c3, _, cdir3, _) = state.begin_confirm().unwrap();
+        assert_eq!(
+            state.finish_confirm(
+                c3,
+                cdir3,
+                &dir_a,
+                Err(SafeImportError::internal("暂不可用", "读取")),
+                None
+            ),
+            SafeImportConfirmOutcome::Rejected {
+                stale_preview: false,
+                local_changed: false,
+            }
+        );
+        assert!(state.is_confirming());
+        let (c4, _, cdir4, _) = state.begin_confirm().unwrap();
+        assert!(state.view().result_lines.is_empty());
+        let stale_err = SafeImportError::from_backup_error(
+            &BackupError::Rejected("备份包内容已变化或损坏，请重新预览"),
+            &dir_a,
+        );
+        assert_eq!(
+            state.finish_confirm(c4, cdir4, &dir_a, Err(stale_err), None),
+            SafeImportConfirmOutcome::Rejected {
+                stale_preview: true,
+                local_changed: false,
+            }
+        );
+        let v_stale = state.view();
+        assert!(!v_stale.confirming);
+        assert!(v_stale.lines.is_empty());
+        assert_eq!(v_stale.result_lines.len(), 1);
+        assert_eq!(
+            v_stale.result_lines[0].text,
+            "备份包内容已变化或损坏，请重新预览"
+        );
+        assert!(state.begin_confirm().is_none());
+
+        // 6. 可重试失败 -> 重试成功：清除待确认凭据且结果不包含旧告警。
+        let pseq3 = state.begin_prepare();
+        assert!(state.finish_prepare(pseq3, dir_a.clone(), &dir_a, pkg, Ok(confirmation.clone())));
+        let (c5, _, cdir5, _) = state.begin_confirm().unwrap();
+        let _ = state.finish_confirm(
+            c5,
+            cdir5,
+            &dir_a,
+            Err(SafeImportError::internal("首次失败", "读取")),
+            None,
+        );
+        let (c6, _, cdir6, _) = state.begin_confirm().unwrap();
+        assert!(state.view().result_lines.is_empty());
+        let ok = LegacySafeImportOutcome {
+            overview: confirmation.preview().preview.overview.clone(),
+            rollback_backup: dir_a.join("backups").join("import-9002.zip"),
+            legacy: confirmation.preview().legacy.clone(),
+        };
+        assert_eq!(
+            state.finish_confirm(c6, cdir6, &dir_a, Ok(ok), None),
+            SafeImportConfirmOutcome::Applied { invalid: false }
+        );
+        let v_ok = state.view();
+        assert!(!v_ok.confirming);
+        assert!(v_ok.result_lines.iter().all(|l| l.text != "首次失败"));
+        assert!(
+            v_ok.result_lines
+                .iter()
+                .any(|l| !l.warning && l.text == "回滚包：backups/import-9002.zip")
         );
     }
 }

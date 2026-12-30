@@ -15,7 +15,7 @@ use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{ImportLine, Panel, SettingsBackup, SettingsLayoutBox, SettingsPageData};
 
@@ -272,6 +272,30 @@ fn apply_error_result(ui: &Panel, status: &str, message: &str) {
     data.set_import_result_error(true);
 }
 
+fn apply_confirm_error(ui: &Panel, preview: &LegacySafeImportPreview, status: &str, message: &str) {
+    apply_preview(ui, preview);
+    let data = ui.global::<SettingsPageData>();
+    data.set_import_status(status.into());
+    data.set_import_result_lines(ModelRc::new(VecModel::from(vec![ImportLine {
+        text: message.into(),
+        heading: false,
+        warning: true,
+    }])));
+    data.set_import_result_error(true);
+}
+
+fn clear_confirm_and_result(ui: &Panel) {
+    let data = ui.global::<SettingsPageData>();
+    data.set_import_confirming(false);
+    data.set_import_action("导入".into());
+    data.set_import_enabled(true);
+    data.set_import_overview("".into());
+    data.set_import_lines(ModelRc::new(VecModel::from(Vec::<ImportLine>::new())));
+    data.set_import_status("".into());
+    data.set_import_result_lines(ModelRc::new(VecModel::from(Vec::<ImportLine>::new())));
+    data.set_import_result_error(false);
+}
+
 fn long_path_preview() -> LegacySafeImportPreview {
     let mut preview = rich_conflict_preview();
     preview.legacy.conflicts = vec![
@@ -317,6 +341,18 @@ fn settings_page_wires_only_preview_bound_safe_restore() {
     assert!(settings.contains("导入后重载自定义应用失败"));
     assert!(settings.contains("settle_import_windows(false)"));
     assert!(settings.contains("settle_import_windows(true)"));
+    let hold_import_pos = settings.find("Hold::Import =>").expect("Hold::Import arm");
+    let hold_import_end = hold_import_pos
+        + settings[hold_import_pos..]
+            .find("Hold::LegacyExport =>")
+            .expect("Hold::LegacyExport arm");
+    let hold_import_arm = &settings[hold_import_pos..hold_import_end];
+    assert!(
+        hold_import_arm.contains("set_import_status(\"\".into())")
+            && hold_import_arm.contains("set_import_result_lines")
+            && hold_import_arm.contains("set_import_result_error(false)"),
+        "Hold::Import 必须立即清除上一轮过时告警"
+    );
     assert!(!settings.contains(".import(&path"));
     assert!(!settings.contains(".inspect(&path"));
     assert!(!settings.contains(".import_preserving_legacy_todos("));
@@ -441,6 +477,108 @@ fn safe_restore_busy_state_blocks_import_cancel_and_backup_restore() {
     assert_eq!(confirms.get(), 0);
     assert_eq!(cancels.get(), 0);
     assert_eq!(restores.get(), 0);
+}
+
+#[test]
+fn safe_restore_confirming_error_is_visible_without_overlap_and_clears_on_retry_or_cancel() {
+    let preview = rich_conflict_preview();
+    let cases = [
+        (false, 760.0, 560.0, 1.0),
+        (true, 634.0, 440.0, 1.0),
+        (false, 634.0, 440.0, 1.0),
+        (false, 760.0, 560.0, 1.5),
+    ];
+    for (dark, width, height, scale) in cases {
+        let (ui, window) = open(dark, width, height, scale);
+        let data = ui.global::<SettingsPageData>();
+        data.set_backups(ModelRc::new(VecModel::from(vec![SettingsBackup {
+            label: "手动 2026-12-30 08:00".into(),
+        }])));
+        apply_confirm_error(&ui, &preview, "导入失败", "无法读取：copy.zip");
+        pump(&ui, &window);
+
+        let scroll = data.get_data_scroll_box();
+        let row = data.get_import_row();
+        let result_box = data.get_import_result_box();
+        let tools = data.get_import_tools_box();
+        assert!(scroll.shown && row.shown, "scroll/row 应可见");
+        assert!(
+            result_box.shown && result_box.h > 0.0,
+            "确认态保留预览时错误区必须可见 ({width}x{height}@{scale}, dark={dark}): {result_box:?}"
+        );
+        assert!(tools.shown && tools.h > 0.0, "预览区必须保留: {tools:?}");
+        assert!(result_box.h <= 176.5 && tools.h <= 176.5);
+        assert!(
+            result_box.x >= scroll.x && result_box.x + result_box.w <= scroll.x + scroll.w + 0.5
+        );
+        assert!(tools.x >= scroll.x && tools.x + tools.w <= scroll.x + scroll.w + 0.5);
+        assert_apart("import_row vs import_result", &row, &result_box);
+        assert_apart("import_result vs import_tools", &result_box, &tools);
+        assert_apart("import_row vs import_tools", &row, &tools);
+        assert!(
+            result_box.y >= row.y + row.h - 0.5 && tools.y >= result_box.y + result_box.h - 0.5,
+            "错误应紧贴确认行下方且在预览区上方: row={row:?} result={result_box:?} tools={tools:?}"
+        );
+        assert!(
+            result_box.y + result_box.h <= scroll.y + scroll.h + 0.5,
+            "即使窄窗长权限预览也必须立刻看见错误: scroll={scroll:?} result={result_box:?}"
+        );
+    }
+
+    // 真实点击重试与取消：重试期间清除旧告警，新失败只显示最新错误，取消后两者皆隐藏。
+    let (ui, window) = open(false, 634.0, 440.0, 1.0);
+    let data = ui.global::<SettingsPageData>();
+    let confirms = Rc::new(Cell::new(0));
+    let cancels = Rc::new(Cell::new(0));
+    {
+        let confirms = Rc::clone(&confirms);
+        data.on_confirm_import(move || confirms.set(confirms.get() + 1));
+        let cancels = Rc::clone(&cancels);
+        data.on_cancel_import(move || cancels.set(cancels.get() + 1));
+    }
+    apply_confirm_error(&ui, &preview, "导入失败", "无法读取：copy.zip");
+    pump(&ui, &window);
+    assert!(data.get_import_result_box().shown);
+    assert!(data.get_import_tools_box().shown);
+
+    let row = data.get_import_row();
+    // 点击「确认导入」发起重试，模拟 hold(Import) 清除旧告警并进入忙态。
+    click(&ui, row.x + row.w - 36.0, row.y + row.h / 2.0);
+    assert_eq!(confirms.get(), 1, "点击确认导入应触发重试");
+    data.set_import_enabled(false);
+    data.set_import_action("正在导入".into());
+    data.set_import_status("".into());
+    data.set_import_result_lines(ModelRc::new(VecModel::from(Vec::<ImportLine>::new())));
+    data.set_import_result_error(false);
+    pump(&ui, &window);
+    assert!(
+        !data.get_import_result_box().shown,
+        "重试期间必须清除旧告警"
+    );
+    assert!(data.get_import_tools_box().shown, "重试期间保留预览");
+
+    // 模拟重试再次失败，更新为新原因。
+    apply_confirm_error(&ui, &preview, "导入失败", "不能开始导入，可重试或取消");
+    pump(&ui, &window);
+    assert!(data.get_import_result_box().shown);
+    assert_eq!(data.get_import_result_lines().row_count(), 1);
+    assert_eq!(
+        data.get_import_result_lines()
+            .row_data(0)
+            .expect("error line")
+            .text
+            .as_str(),
+        "不能开始导入，可重试或取消"
+    );
+
+    // 点击「取消」清除确认态与错误。
+    let row = data.get_import_row();
+    click(&ui, row.x + row.w - 72.0 - 8.0 - 23.0, row.y + row.h / 2.0);
+    assert_eq!(cancels.get(), 1, "点击取消应触发取消回调");
+    clear_confirm_and_result(&ui);
+    pump(&ui, &window);
+    assert!(!data.get_import_result_box().shown);
+    assert!(!data.get_import_tools_box().shown);
 }
 
 #[test]
@@ -586,5 +724,30 @@ fn safe_restore_shots() {
         let res = safe_import_result_view(&preview.legacy, &outcome, data_dir, Some("加载失败"));
         apply_result(&ui, res);
         save_ppm("restore-result-reload-error-light", &ui, &window);
+    }
+
+    // 10. 浅色常规窗：确认态可重试写前失败（保留预览 + 取消/确认导入 + 紧贴下方的脱敏错误）
+    {
+        let (ui, window) = open(false, 760.0, 560.0, 1.0);
+        let data = ui.global::<SettingsPageData>();
+        data.set_backups(ModelRc::new(VecModel::from(vec![SettingsBackup {
+            label: "手动 2026-12-30 08:00".into(),
+        }])));
+        apply_confirm_error(&ui, &preview, "导入失败", "无法读取：copy.zip");
+        save_ppm("restore-confirm-retry-error-light", &ui, &window);
+    }
+
+    // 11. 深色窄小窗 (634x440)：确认态可重试写前失败（长权限预览下错误仍立即可见、无重叠）
+    {
+        let (ui, window) = open(true, 634.0, 440.0, 1.0);
+        apply_confirm_error(&ui, &preview, "导入失败", "无法读取：copy.zip");
+        save_ppm("restore-confirm-retry-error-narrow-dark", &ui, &window);
+    }
+
+    // 12. 浅色 1.5x 高 DPI：确认态可重试写前失败
+    {
+        let (ui, window) = open(false, 760.0, 560.0, 1.5);
+        apply_confirm_error(&ui, &preview, "导入失败", "无法读取：copy.zip");
+        save_ppm("restore-confirm-retry-error-hidpi-light", &ui, &window);
     }
 }

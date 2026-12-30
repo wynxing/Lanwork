@@ -622,7 +622,14 @@ impl SettingsPage {
             Hold::Backup => data.set_backup_action("正在备份".into()),
             Hold::Export => data.set_export_action("正在导出".into()),
             Hold::Read => data.set_import_action("正在读取".into()),
-            Hold::Import => data.set_import_action("正在导入".into()),
+            Hold::Import => {
+                data.set_import_action("正在导入".into());
+                data.set_import_status("".into());
+                data.set_import_result_lines(ModelRc::new(
+                    VecModel::from(Vec::<ImportLine>::new()),
+                ));
+                data.set_import_result_error(false);
+            }
             Hold::LegacyExport => data.set_legacy_export_action("正在导出".into()),
             Hold::LegacyExtract => data.set_legacy_zip_action("正在提取".into()),
         }
