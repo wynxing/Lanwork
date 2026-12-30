@@ -22,7 +22,6 @@ use lanwork_core::panel::{
 };
 use lanwork_core::shell::{Backdrop, WorkArea, solid_rgb, to_physical};
 use lanwork_core::storage::Store;
-use lanwork_core::todos::TodoCommands;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{CloseRequestResponse, ComponentHandle};
 use windows::Win32::Foundation::HWND;
@@ -73,8 +72,8 @@ thread_local! {
     static FREEZE_PERSIST: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn install(store: Store, todos: TodoCommands, config: ConfigCommands) {
-    crate::tool_runtime::install(store.clone(), todos, config);
+pub(crate) fn install(store: Store, config: ConfigCommands) {
+    crate::tool_runtime::install(store.clone(), config);
     bar_win::add_move_hook(on_move);
     SHELLS.with(|cell| {
         *cell.borrow_mut() = Some(Shells {
@@ -138,10 +137,6 @@ pub(crate) fn reload_tool(tool_id: &str) {
         let id = window.id.clone();
         crate::tool_runtime::reload(&id, ui);
     });
-}
-
-pub(crate) fn on_todos_changed() {
-    crate::tool_runtime::on_todos_changed();
 }
 
 pub(crate) fn save_for_quit() {

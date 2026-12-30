@@ -421,15 +421,7 @@ impl BackupService {
             let (events, rollback_backup) = self.import_holding(&files, now_ms, mode)?;
             Ok::<_, BackupError>((events, rollback_backup, legacy))
         })?;
-        self.store.reload_memories()?;
-        for event in events {
-            self.store.publish_change(event);
-        }
-        Ok(LegacySafeImportOutcome {
-            overview,
-            rollback_backup,
-            legacy,
-        })
+        self.finish_legacy_safe_import(overview, rollback_backup, legacy, events)
     }
 
     /// 退役后可选用的导入/恢复路径（与 [`Self::import`] 共用写入与回滚实现）。
@@ -459,15 +451,31 @@ impl BackupService {
             let (events, rollback_backup) = self.import_holding(&files, now_ms, mode)?;
             Ok::<_, BackupError>((events, rollback_backup, legacy))
         })?;
-        self.store.reload_memories()?;
-        for event in events {
-            self.store.publish_change(event);
-        }
-        Ok(LegacySafeImportOutcome {
+        self.finish_legacy_safe_import(overview, rollback_backup, legacy, events)
+    }
+
+    fn finish_legacy_safe_import(
+        &self,
+        overview: PackageOverview,
+        rollback_backup: PathBuf,
+        legacy: LegacyTodoRestoreReport,
+        events: Vec<EntityChanged>,
+    ) -> Result<LegacySafeImportOutcome, BackupError> {
+        let outcome = LegacySafeImportOutcome {
             overview,
             rollback_backup,
             legacy,
-        })
+        };
+        if let Err(source) = self.store.reload_memories() {
+            return Err(BackupError::ReloadAfterImport {
+                outcome: Box::new(outcome),
+                source,
+            });
+        }
+        for event in events {
+            self.store.publish_change(event);
+        }
+        Ok(outcome)
     }
 
     /// 启动时若有 `import.pending`，用其中的备份恢复并删掉该文件。
@@ -984,7 +992,7 @@ fn format_utc_minute(at_ms: i64) -> String {
 }
 
 /// Howard Hinnant 的公历算法。`days` 是 Unix 纪元起的天数。
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1989,5 +1997,143 @@ text = \"没有数据\"
         assert_eq!(format_utc_minute(0), "1970-01-01 00:00");
         assert_eq!(format_utc_minute(86_400_000), "1970-01-02 00:00");
         assert_eq!(format_utc_minute(1_700_000_000_000), "2023-11-14 22:13");
+    }
+
+    struct FailingReload(std::sync::atomic::AtomicBool);
+
+    impl crate::storage::MemoryReload for FailingReload {
+        fn reload_memory(&self) -> Result<(), String> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("模拟内存重载失败".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_import_reload_failure_preserves_rollback_and_clears_confirmation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_src_temp, src) = store();
+        let temp = TempDir::new();
+        let src_dir = src.data_dir();
+        std::fs::create_dir_all(src_dir.join("notes")).unwrap();
+        std::fs::write(
+            src_dir.join("notes/new-note.json"),
+            r#"{"schemaVersion":1,"id":"new-note","title":"新便签","body":"new"}"#,
+        )
+        .unwrap();
+        let pkg = temp.path().join("source.zip");
+        BackupService::open(src).export(&pkg, 1000).unwrap();
+
+        let (_local_temp, store) = store();
+        let data_dir = store.data_dir();
+        std::fs::create_dir_all(data_dir.join("todos")).unwrap();
+        std::fs::create_dir_all(data_dir.join("notes")).unwrap();
+        std::fs::write(
+            data_dir.join("todos/inbox.json"),
+            r#"{"schemaVersion":1,"id":"inbox","name":"收件箱","items":[{"id":"t1","title":"旧待办","completed":false,"deletedAt":null}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("notes/old-note.json"),
+            r#"{"schemaVersion":1,"id":"old-note","title":"旧便签","body":"old"}"#,
+        )
+        .unwrap();
+        // 预置同名回滚包，确保实际返回带 -1 后缀的回滚路径。
+        std::fs::create_dir_all(store.backups_dir()).unwrap();
+        std::fs::write(store.backups_dir().join("import-9000.zip"), b"existing").unwrap();
+
+        // 不依赖旧 TodoCommands，仅注册确定性重载故障探针。
+        let reloader = Arc::new(FailingReload(AtomicBool::new(true)));
+        let reload_dyn: Arc<dyn crate::storage::MemoryReload> = reloader.clone();
+        store.watch_memory(&reload_dyn);
+        let rx = store.subscribe();
+
+        let backup = BackupService::open(store.clone());
+        let conf = backup.prepare_import_preserving_legacy_todos(&pkg).unwrap();
+        let mut state = crate::panel::SafeImportState::default();
+        let pseq = state.begin_prepare();
+        assert!(state.finish_prepare(pseq, data_dir.clone(), &data_dir, pkg.clone(), Ok(conf)));
+        let (cseq, cpath, cdir, cconf) = state.begin_confirm().unwrap();
+
+        let err = backup
+            .confirm_import_preserving_legacy_todos(&cpath, &cconf, 9000)
+            .unwrap_err();
+        let rollback_path = match &err {
+            BackupError::ReloadAfterImport { outcome, .. } => {
+                assert_eq!(
+                    outcome.legacy.disposition,
+                    LegacyTodoRestoreDisposition::PreservedLocal
+                );
+                outcome.rollback_backup.clone()
+            }
+            other => panic!("expected ReloadAfterImport, got {other:?}"),
+        };
+        assert!(rollback_path.ends_with("import-9000-1.zip"));
+        assert!(rollback_path.exists());
+        assert!(!data_dir.join("notes/old-note.json").exists());
+        assert!(data_dir.join("notes/new-note.json").exists());
+        assert!(!data_dir.join("import.pending").exists());
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "内存重载失败后不得发布变更事件"
+        );
+
+        // 回滚包可只读提取导入前旧待办。
+        let extracted = temp.path().join("extracted.json");
+        let summary = backup
+            .export_legacy_todos_from_package(&rollback_path, &extracted, 9001)
+            .unwrap();
+        assert_eq!(summary.items, 1);
+
+        // 状态机按「已导入，部分未生效」处理并清除旧凭据。
+        let ui_err = crate::panel::SafeImportError::from_backup_error(&err, &data_dir);
+        assert_eq!(
+            state.finish_confirm(cseq, cdir, &data_dir, Err(ui_err), None),
+            crate::panel::SafeImportConfirmOutcome::Applied { invalid: false }
+        );
+        assert!(!state.is_confirming(), "已落盘后旧凭据必须失效");
+        assert!(state.begin_confirm().is_none());
+        let view = state.view();
+        assert_eq!(view.status, "已导入，部分未生效");
+        assert!(view.result_error);
+        assert!(
+            view.result_lines
+                .iter()
+                .any(|l| !l.warning && l.text == "回滚包：backups/import-9000-1.zip")
+        );
+        assert!(
+            view.result_lines
+                .iter()
+                .any(|l| !l.warning && l.text == "已保留本机 1 份历史文件")
+        );
+        assert!(
+            view.result_lines
+                .iter()
+                .any(|l| l.warning && l.text == "未生效：加载失败")
+        );
+
+        // 真正写前失败仍返回 Rejected，而非 ReloadAfterImport。
+        reloader.0.store(false, Ordering::SeqCst);
+        let conf2 = backup.prepare_import_preserving_legacy_todos(&pkg).unwrap();
+        let pseq2 = state.begin_prepare();
+        state.finish_prepare(pseq2, data_dir.clone(), &data_dir, pkg.clone(), Ok(conf2));
+        let (cseq2, cpath2, cdir2, cconf2) = state.begin_confirm().unwrap();
+        std::fs::write(&pkg, b"tampered").unwrap();
+        let pre_err = backup
+            .confirm_import_preserving_legacy_todos(&cpath2, &cconf2, 9100)
+            .unwrap_err();
+        assert!(!matches!(pre_err, BackupError::ReloadAfterImport { .. }));
+        let pre_ui_err = crate::panel::SafeImportError::from_backup_error(&pre_err, &data_dir);
+        assert_eq!(
+            state.finish_confirm(cseq2, cdir2, &data_dir, Err(pre_ui_err), None),
+            crate::panel::SafeImportConfirmOutcome::Rejected {
+                stale_preview: true,
+                local_changed: false,
+            }
+        );
     }
 }

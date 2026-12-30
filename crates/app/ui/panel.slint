@@ -1,46 +1,12 @@
 // 面板。左侧是产品名、图标标签和关闭，右侧是当前标签的内容。版式由这里决定，数据和动作在 Rust。
 // 风格与搜索条一致：亚克力时客户区透明，纯色时由这里画满；深浅两套配色。
 
-import { ListView, Palette } from "std-widgets.slint";
-import { Btn, Check, Chip, Field, Ink, LanworkTheme, Segments } from "widgets.slint";
+import { Palette } from "std-widgets.slint";
+import { Ink, LanworkTheme } from "widgets.slint";
 import { AppsPage } from "appspage.slint";
 import { NotesPage, NotesPageData } from "notespage.slint";
 import { SettingsPage } from "settingspage.slint";
 import { ShelvesPage, ShelvesPageData } from "shelvespage.slint";
-
-export struct PanelRow {
-    title: string,
-    completed: bool,
-    current: bool,
-    due: string,
-    overdue: bool,
-    recurrence: string,
-    source: string,
-    // 回收站里：还剩几天被清除。
-    note: string,
-    // 有收纳分组关联了这条待办。
-    shelf: bool,
-}
-
-export struct PanelList {
-    name: string,
-    count: int,
-}
-
-export struct PanelDetail {
-    title: string,
-    due: string,
-    remind: string,
-    // 0 无，1 每天，2 每周，3 每两周，4 每月。
-    recurrence: int,
-    until: string,
-    has-source: bool,
-    // 有收纳分组关联了这条待办。
-    has-shelf: bool,
-    current: bool,
-    can-up: bool,
-    can-down: bool,
-}
 
 export component Panel inherits Window {
     title: "Lanwork";
@@ -59,71 +25,14 @@ export component Panel inherits Window {
     in property <[string]> tab-titles;
     in-out property <int> tab;
 
-    in property <[PanelList]> lists;
-    // 回收站被选中时是 -1。
-    in property <int> selected-list;
-    in property <bool> trash-selected;
-    in property <int> trash-count;
-    in property <bool> can-delete-list;
-    in property <[PanelRow]> rows;
-    in property <int> selected-row: -1;
-    in property <PanelDetail> detail;
-    in property <int> detail-version;
     in property <string> error;
+    in property <string> hotkey-error;
+    out property <string> visible-error: error != "" ? error : hotkey-error;
 
     callback tab-selected(int);
     callback close-panel();
     callback escape();
     callback drag-window();
-    callback select-list(int);
-    callback select-trash();
-    callback create-list(string);
-    callback delete-list();
-    callback add-item(string);
-    callback select-row(int);
-    callback toggle-complete(int);
-    callback toggle-current();
-    callback open-source();
-    callback move-item(bool);
-    callback delete-item();
-    callback restore-item();
-    callback purge-item();
-    callback commit-title(string);
-    callback commit-due(string);
-    callback commit-remind(string);
-    callback choose-recurrence(int);
-    callback commit-until(string);
-    callback edit-title(string);
-    callback edit-due(string);
-    callback edit-remind(string);
-    callback edit-until(string);
-    callback compose-field(bool);
-    in property <string> todo-conflict-title;
-    callback keep-local-todo();
-    callback keep-external-todo();
-    callback open-shelf();
-    callback float-todos();
-
-    // 处理模式。收件箱有未完成条目时，清单顶部有「处理 N 条」。
-    in property <bool> show-process: false;
-    in property <string> process-label;
-    in property <bool> triage-open: false;
-    in property <bool> triage-show-card: false;
-    in property <string> triage-status;
-    in property <string> triage-progress;
-    in property <string> triage-title;
-    in property <string> triage-due;
-    in property <string> triage-source;
-    in property <[string]> triage-actions;
-    in property <bool> triage-picker: false;
-    in property <[string]> triage-lists;
-    in property <int> triage-list-index: 0;
-
-    callback start-triage();
-    // 返回真表示这个键已经处理，调用方接受它。code 见 core 的 KEY_*。
-    callback triage-key(int, bool) -> bool;
-    callback triage-click(int);
-    callback triage-pick(int);
 
     // 收纳页的放下区域，窗口客户区里的逻辑像素。OLE 放下目标用它判断指针在不在收纳页上。
     property <length> spine-width: 64px;
@@ -159,11 +68,7 @@ export component Panel inherits Window {
     out property <length> shelf-zone-x: spine-width;
     out property <length> shelf-zone-y: 0px;
     out property <length> shelf-zone-w: panel-width - spine-width;
-    out property <length> shelf-zone-h: panel-height - (error != "" ? 32px : 0px);
-
-    property <length> rail-width: 168px;
-    property <length> row-height: 44px;
-    property <bool> has-selection: selected-row >= 0 && selected-row < rows.length;
+    out property <length> shelf-zone-h: panel-height - (visible-error != "" ? 32px : 0px);
 
     property <Ink> c: LanworkTheme.palette(dark);
 
@@ -209,11 +114,6 @@ export component Panel inherits Window {
         rail.focus();
     }
 
-    public function focus-triage() {
-        triage-input.focus();
-    }
-
-    // 按住 Esc 退出处理模式后，同一次按住的重复不要再收起面板。松开，或出现一次不是重复的按下，就清掉。
     property <bool> swallow-esc-repeat: false;
 
     function swallow-held-escape(text: string, repeat: bool) -> bool {
@@ -227,12 +127,6 @@ export component Panel inherits Window {
         return false;
     }
 
-    function arm-held-escape(text: string) {
-        if text == Key.Escape && !root.triage-open {
-            root.swallow-esc-repeat = true;
-        }
-    }
-
     // dismiss-layer 的返回值。避免同一次按键调用两次。
     property <int> shelf-layer;
 
@@ -241,17 +135,13 @@ export component Panel inherits Window {
         if root.swallow-held-escape(Key.Escape, repeat) {
             return true;
         }
-        if root.triage-open {
-            if triage-input.preedit-text != "" {
-                return false;
-            }
-            return root.triage-handle(Key.Escape, false, false, false, false, repeat);
-        }
-        if root.tab == 1 && NotesPageData.selecting {
+        root.swallow-esc-repeat = true;
+        if root.tab == 0 && NotesPageData.selecting {
             NotesPageData.set-selecting(false);
-        } else if root.tab == 2 {
+        } else if root.tab == 1 {
             root.shelf-layer = ShelvesPageData.dismiss-layer();
             if root.shelf-layer == 2 {
+                root.swallow-esc-repeat = false;
                 return false;
             }
             if root.shelf-layer == 0 {
@@ -261,64 +151,6 @@ export component Panel inherits Window {
             root.escape();
         }
         return true;
-    }
-
-    // 组合输入期间不把 1 至 5 交给处理模式。preedit 非空时返回假，按键交还输入法。
-    function triage-code(text: string) -> int {
-        if text == "1" { return 1; }
-        if text == "2" { return 2; }
-        if text == "3" { return 3; }
-        if text == "4" { return 4; }
-        if text == "5" { return 5; }
-        if text == Key.Escape { return 27; }
-        if text == Key.Return { return 13; }
-        if text == Key.UpArrow { return 38; }
-        if text == Key.DownArrow { return 40; }
-        return 0;
-    }
-
-    function triage-handle(text: string, control: bool, alt: bool, shift: bool, meta: bool, repeat: bool) -> bool {
-        if root.swallow-held-escape(text, repeat) {
-            return true;
-        }
-        if !root.triage-open || triage-input.preedit-text != "" {
-            return false;
-        }
-        if repeat {
-            return true;
-        }
-        if triage-code(text) == 0 {
-            return false;
-        }
-        if !root.triage-key(triage-code(text), control || alt || shift || meta) {
-            return false;
-        }
-        root.arm-held-escape(text);
-        return true;
-    }
-
-    public function clear-new-item() {
-        new-item.clear();
-    }
-
-    public function clear-new-list() {
-        new-list.clear();
-    }
-
-    // 让某一行留在可见范围里。
-    public function ensure-row-visible(index: int) {
-        if index < 0 {
-            return;
-        }
-        if -list.content-y > index * row-height {
-            list.content-y = -(index * row-height);
-        } else if -list.content-y + list.visible-height < (index + 1) * row-height {
-            list.content-y = -((index + 1) * row-height - list.visible-height);
-        }
-    }
-
-    public function scroll-to-top() {
-        list.content-y = 0px;
     }
 
         // 只在等待悬停提示时跑一次。触发后 tip-wait 变假，定时器停下。
@@ -338,18 +170,6 @@ export component Panel inherits Window {
             if event.text == Key.Escape {
                 return root.panel-escape(event.repeat) ? accept : reject;
             }
-            if root.swallow-held-escape(event.text, event.repeat) {
-                return accept;
-            }
-            if root.triage-open {
-                if triage-input.preedit-text != "" {
-                    return reject;
-                }
-                if root.triage-handle(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, event.repeat) {
-                    return accept;
-                }
-                return reject;
-            }
             reject
         }
 
@@ -364,7 +184,7 @@ export component Panel inherits Window {
             x: 0px;
             y: 0px;
             width: root.spine-width;
-            height: parent.height - (root.error != "" ? 32px : 0px);
+            height: parent.height - (root.visible-error != "" ? 32px : 0px);
 
             changed has-focus => {
                 if self.has-focus && !root.rail-focused {
@@ -455,10 +275,9 @@ export component Panel inherits Window {
                     fill: transparent;
                     stroke: index == root.tab ? c.accent : c.tertiary;
                     stroke-width: 1.6px;
-                    commands: index == 0 ? "M8 2.9a5.1 5.1 0 1 0 0.01 0z M5.4 8.2l1.8 1.8 3.5-3.7"
-                        : index == 1 ? "M5.2 3h8.2v7.2 M2.6 5.2h8.6V13H2.6z M4.4 7.8h5 M4.4 9.8h3.2"
-                        : index == 2 ? "M3 6.2h10l-.9 6.2H3.9z M5.2 6.2V4.2h5.6v2"
-                        : index == 3 ? "M2.8 2.8h4.2v4.2h-4.2z M9 2.8h4.2v4.2h-4.2z M2.8 9h4.2v4.2h-4.2z M9 9h4.2v4.2h-4.2z"
+                    commands: index == 0 ? "M5.2 3h8.2v7.2 M2.6 5.2h8.6V13H2.6z M4.4 7.8h5 M4.4 9.8h3.2"
+                        : index == 1 ? "M3 6.2h10l-.9 6.2H3.9z M5.2 6.2V4.2h5.6v2"
+                        : index == 2 ? "M2.8 2.8h4.2v4.2h-4.2z M9 2.8h4.2v4.2h-4.2z M2.8 9h4.2v4.2h-4.2z M9 9h4.2v4.2h-4.2z"
                         : "M3 5.2h10 M3 10.8h10 M6.2 3.85a1.35 1.35 0 1 0 0.01 0z M10.2 9.45a1.35 1.35 0 1 0 0.01 0z";
                 }
 
@@ -510,42 +329,30 @@ export component Panel inherits Window {
             }
         }
 
-            // 标签内容。待办 0、便签 1、收纳 2、应用 3、设置 4。
-            if root.tab == 3: AppsPage {
+            // 便签、收纳、应用、设置，与 PanelTab::ALL 顺序一致。
+            if root.tab == 2: AppsPage {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
             }
 
-            if root.tab == 4: SettingsPage {
+            if root.tab == 3: SettingsPage {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
             }
 
-            if root.tab == 1: NotesPage {
+            if root.tab == 0: NotesPage {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
-                c: root.c;
-                dark: root.dark;
-                escape => {
-                    root.escape();
-                }
-            }
-
-            if root.tab == 2: ShelvesPage {
-                x: root.spine-width;
-                y: 0px;
-                width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
                 escape => {
@@ -553,771 +360,26 @@ export component Panel inherits Window {
                 }
             }
 
-            todo-body := Rectangle {
-                visible: root.tab == 0;
+            if root.tab == 1: ShelvesPage {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
-                property <length> conflict-h: root.todo-conflict-title != "" ? 40px : 0px;
-
-                // 左侧清单。处理模式时整页换成一张卡片，清单栏先让开。
-                Rectangle {
-                    visible: !root.triage-open;
-                    x: 0px;
-                    width: rail-width;
-                    height: parent.height - todo-body.conflict-h;
-
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 2px;
-
-                        for entry[index] in lists: Rectangle {
-                            height: 36px;
-                            border-radius: 6px;
-                            background: !trash-selected && index == selected-list ? c.selection : list-touch.has-hover ? c.hover : transparent;
-
-                            Text {
-                                x: 12px;
-                                width: parent.width - 24px - 28px;
-                                height: parent.height;
-                                text: entry.name;
-                                color: c.ink;
-                                font-size: 13px;
-                                font-weight: !trash-selected && index == selected-list ? 600 : 400;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            if entry.count > 0: Text {
-                                x: parent.width - 12px - 28px;
-                                width: 28px;
-                                height: parent.height;
-                                text: entry.count;
-                                color: c.tertiary;
-                                font-size: 12px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                            }
-
-                            list-touch := TouchArea {
-                                clicked => {
-                                    root.select-list(index);
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 36px;
-                            border-radius: 6px;
-                            background: trash-selected ? c.selection : trash-touch.has-hover ? c.hover : transparent;
-
-                            Text {
-                                x: 12px;
-                                width: parent.width - 24px - 28px;
-                                height: parent.height;
-                                text: "回收站";
-                                color: c.ink;
-                                font-size: 13px;
-                                font-weight: trash-selected ? 600 : 400;
-                                vertical-alignment: center;
-                            }
-
-                            if trash-count > 0: Text {
-                                x: parent.width - 12px - 28px;
-                                width: 28px;
-                                height: parent.height;
-                                text: trash-count;
-                                color: c.tertiary;
-                                font-size: 12px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                            }
-
-                            trash-touch := TouchArea {
-                                clicked => {
-                                    root.select-trash();
-                                }
-                            }
-                        }
-                    }
-
-                    new-list := Field {
-                        x: 8px;
-                        y: parent.height - self.height - 8px;
-                        width: parent.width - 16px;
-                        name: "新建清单";
-                        c: root.c;
-                        committed(text) => {
-                            root.create-list(text);
-                        }
-                        escape => {
-                            root.escape();
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: !root.triage-open;
-                    x: rail-width;
-                    width: 1px;
-                    height: parent.height - todo-body.conflict-h;
-                    background: c.divider;
-                }
-
-                // 右侧内容。
-                Rectangle {
-                    visible: !root.triage-open;
-                    x: rail-width + 1px;
-                    width: parent.width - rail-width - 1px;
-                    height: parent.height - todo-body.conflict-h;
-
-                    VerticalLayout {
-                        HorizontalLayout {
-                            padding: 12px;
-                            padding-bottom: 8px;
-                            spacing: 8px;
-                            height: 50px;
-
-                            new-item := Field {
-                                visible: !trash-selected;
-                                name: "新建待办";
-                                c: root.c;
-                                committed(text) => {
-                                    root.add-item(text);
-                                }
-                                escape => {
-                                    root.escape();
-                                }
-                            }
-
-                            if !trash-selected && can-delete-list: Btn {
-                                text: "删除清单";
-                                c: root.c;
-                                danger: true;
-                                clicked => {
-                                    root.delete-list();
-                                }
-                            }
-
-                            Btn {
-                                text: "悬浮";
-                                c: root.c;
-                                clicked => {
-                                    root.float-todos();
-                                }
-                            }
-                        }
-
-                        if root.show-process: HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            height: 36px;
-                            alignment: start;
-
-                            Btn {
-                                text: root.process-label;
-                                c: root.c;
-                                clicked => {
-                                    root.start-triage();
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            vertical-stretch: 1;
-
-                            if rows.length == 0: Text {
-                                x: 16px;
-                                y: 12px;
-                                text: "没有待办";
-                                color: c.secondary;
-                                font-size: 14px;
-                            }
-
-                            list := ListView {
-                                visible: rows.length > 0;
-
-                                for row[index] in rows: Rectangle {
-                                    property <bool> is-selected: index == root.selected-row;
-
-                                    height: row-height;
-
-                                    Rectangle {
-                                        x: 6px;
-                                        width: parent.width - 12px;
-                                        border-radius: 6px;
-                                        background: is-selected ? c.selection : row-touch.has-hover ? c.hover : transparent;
-                                    }
-
-                                    if is-selected: Rectangle {
-                                        x: 6px;
-                                        y: (parent.height - 16px) / 2;
-                                        width: 3px;
-                                        height: 16px;
-                                        border-radius: 1.5px;
-                                        background: c.accent;
-                                    }
-
-                                    row-touch := TouchArea {
-                                        clicked => {
-                                            root.select-row(index);
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-left: 14px;
-                                        padding-right: 14px;
-                                        spacing: 8px;
-
-                                        if !trash-selected: Check {
-                                            c: root.c;
-                                            checked: row.completed;
-                                            toggled => {
-                                                root.toggle-complete(index);
-                                            }
-                                        }
-
-                                        if !trash-selected && row.completed: Btn {
-                                            text: "取消完成";
-                                            c: root.c;
-                                            clicked => {
-                                                root.toggle-complete(index);
-                                            }
-                                        }
-
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: row.title;
-                                            color: row.completed || trash-selected ? c.tertiary : c.ink;
-                                            font-size: 14px;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-
-                                        if row.current: Chip {
-                                            text: "当前";
-                                            tone: c.accent;
-                                            filled: true;
-                                            on-fill: dark ? #000000 : #ffffff;
-                                        }
-
-                                        if row.due != "": Chip {
-                                            text: row.overdue ? "逾期 " + row.due : row.due;
-                                            tone: row.overdue ? c.critical : c.secondary;
-                                        }
-
-                                        if row.recurrence != "": Chip {
-                                            text: row.recurrence;
-                                            tone: c.secondary;
-                                        }
-
-                                        if row.source != "": Chip {
-                                            text: row.source;
-                                            tone: c.secondary;
-                                        }
-
-                                        if row.shelf: Chip {
-                                            text: "收纳";
-                                            tone: c.secondary;
-                                        }
-
-                                        if row.note != "": Chip {
-                                            text: row.note;
-                                            tone: c.secondary;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if has-selection: Rectangle {
-                            height: 1px;
-                            background: c.divider;
-                        }
-
-                        // 选中条目的字段和动作。
-                        if has-selection: VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                height: 30px;
-
-                                if !trash-selected: Field {
-                                    source-text: detail.title;
-                                    reset: detail-version;
-                                    c: root.c;
-                                    edited(text) => {
-                                        root.edit-title(text);
-                                    }
-                                    composing(active) => {
-                                        root.compose-field(active);
-                                    }
-                                    committed(text) => {
-                                        root.commit-title(text);
-                                    }
-                                    escape => {
-                                        root.escape();
-                                    }
-                                }
-
-                                if trash-selected: Text {
-                                    horizontal-stretch: 1;
-                                    text: detail.title;
-                                    color: c.secondary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                if trash-selected && detail.has-shelf: Btn {
-                                    text: "打开关联收纳";
-                                    c: root.c;
-                                    clicked => {
-                                        root.open-shelf();
-                                    }
-                                }
-
-                                if trash-selected && detail.current: Btn {
-                                    text: "清除当前";
-                                    c: root.c;
-                                    clicked => {
-                                        root.toggle-current();
-                                    }
-                                }
-
-                                if trash-selected: Btn {
-                                    text: "恢复";
-                                    c: root.c;
-                                    clicked => {
-                                        root.restore-item();
-                                    }
-                                }
-
-                                if trash-selected: Btn {
-                                    text: "永久删除";
-                                    c: root.c;
-                                    danger: true;
-                                    clicked => {
-                                        root.purge-item();
-                                    }
-                                }
-
-                                if !trash-selected: Btn {
-                                    text: detail.current ? "清除当前" : "设为当前";
-                                    c: root.c;
-                                    clicked => {
-                                        root.toggle-current();
-                                    }
-                                }
-
-                                if !trash-selected && detail.has-source: Btn {
-                                    text: "打开来源";
-                                    c: root.c;
-                                    clicked => {
-                                        root.open-source();
-                                    }
-                                }
-
-                                if !trash-selected && detail.has-shelf: Btn {
-                                    text: "打开关联收纳";
-                                    c: root.c;
-                                    clicked => {
-                                        root.open-shelf();
-                                    }
-                                }
-
-                                if !trash-selected: Btn {
-                                    text: "上移";
-                                    c: root.c;
-                                    enabled: detail.can-up;
-                                    clicked => {
-                                        root.move-item(true);
-                                    }
-                                }
-
-                                if !trash-selected: Btn {
-                                    text: "下移";
-                                    c: root.c;
-                                    enabled: detail.can-down;
-                                    clicked => {
-                                        root.move-item(false);
-                                    }
-                                }
-
-                                if !trash-selected: Btn {
-                                    text: "删除";
-                                    c: root.c;
-                                    danger: true;
-                                    clicked => {
-                                        root.delete-item();
-                                    }
-                                }
-                            }
-
-                            if !trash-selected: HorizontalLayout {
-                                spacing: 8px;
-                                height: 30px;
-                                alignment: start;
-
-                                Text {
-                                    text: "到期";
-                                    color: c.secondary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                }
-
-                                Field {
-                                    width: 104px;
-                                    source-text: detail.due;
-                                    reset: detail-version;
-                                    c: root.c;
-                                    edited(text) => {
-                                        root.edit-due(text);
-                                    }
-                                    composing(active) => {
-                                        root.compose-field(active);
-                                    }
-                                    committed(text) => {
-                                        root.commit-due(text);
-                                    }
-                                    escape => {
-                                        root.escape();
-                                    }
-                                }
-
-                                Text {
-                                    text: "提醒";
-                                    color: c.secondary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                }
-
-                                Field {
-                                    width: 64px;
-                                    source-text: detail.remind;
-                                    reset: detail-version;
-                                    c: root.c;
-                                    edited(text) => {
-                                        root.edit-remind(text);
-                                    }
-                                    composing(active) => {
-                                        root.compose-field(active);
-                                    }
-                                    committed(text) => {
-                                        root.commit-remind(text);
-                                    }
-                                    escape => {
-                                        root.escape();
-                                    }
-                                }
-
-                                Text {
-                                    text: "周期";
-                                    color: c.secondary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                }
-
-                                Segments {
-                                    items: ["无", "每天", "每周", "每两周", "每月"];
-                                    current: detail.recurrence;
-                                    c: root.c;
-                                    chosen(index) => {
-                                        root.choose-recurrence(index);
-                                    }
-                                }
-                            }
-
-                            if !trash-selected && detail.recurrence > 0: HorizontalLayout {
-                                spacing: 8px;
-                                height: 30px;
-                                alignment: start;
-
-                                Text {
-                                    text: "重复截止";
-                                    color: c.secondary;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                }
-
-                                Field {
-                                    width: 104px;
-                                    source-text: detail.until;
-                                    reset: detail-version;
-                                    c: root.c;
-                                    edited(text) => {
-                                        root.edit-until(text);
-                                    }
-                                    composing(active) => {
-                                        root.compose-field(active);
-                                    }
-                                    committed(text) => {
-                                        root.commit-until(text);
-                                    }
-                                    escape => {
-                                        root.escape();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 处理模式。颜色用主题里的淡色，不用强调色。
-                Rectangle {
-                    visible: root.triage-open;
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-
-                    property <length> card-w: 420px;
-                    property <length> card-h: 148px;
-                    property <length> block-h: 222px;
-                    property <length> block-y: (parent.height - block-h) / 2;
-                    property <length> key-w: 108px;
-                    property <length> key-gap: 8px;
-                    property <length> keys-w: key-w * 5 + key-gap * 4;
-
-                    TouchArea {
-                        clicked => {
-                            triage-input.focus();
-                        }
-                    }
-
-                    triage-input := TextInput {
-                        x: (parent.width - self.width) / 2;
-                        y: block-y;
-                        width: 1px;
-                        height: 1px;
-                        opacity: 0;
-                        single-line: true;
-                        font-size: 1px;
-
-                        edited => {
-                            if self.preedit-text == "" && self.text != "" {
-                                self.text = "";
-                            }
-                        }
-
-                        key-pressed(event) => {
-                            if root.triage-handle(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, event.repeat) {
-                                return accept;
-                            }
-                            reject
-                        }
-
-                        key-released(event) => {
-                            if event.text == Key.Escape {
-                                root.swallow-esc-repeat = false;
-                            }
-                            reject
-                        }
-                    }
-
-                    if !root.triage-show-card: Text {
-                        x: 24px;
-                        y: (parent.height - self.preferred-height) / 2;
-                        width: parent.width - 48px;
-                        text: root.triage-status;
-                        color: c.secondary;
-                        font-size: 16px;
-                        horizontal-alignment: center;
-                        overflow: elide;
-                    }
-
-                    if root.triage-show-card: Text {
-                        x: 24px;
-                        y: block-y;
-                        width: parent.width - 48px;
-                        height: 20px;
-                        text: root.triage-progress;
-                        color: c.tertiary;
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    if root.triage-show-card: Rectangle {
-                        x: (parent.width - card-w) / 2;
-                        y: block-y + 32px;
-                        width: card-w;
-                        height: card-h;
-                        border-radius: 12px;
-                        border-width: 1px;
-                        border-color: c.divider;
-                        background: c.field;
-                        clip: true;
-
-                        VerticalLayout {
-                            padding: 20px;
-                            spacing: 6px;
-
-                            Text {
-                                text: root.triage-title;
-                                color: c.ink;
-                                font-size: 18px;
-                                wrap: word-wrap;
-                                overflow: elide;
-                                height: 48px;
-                            }
-
-                            if root.triage-due != "": Text {
-                                text: root.triage-due;
-                                color: c.secondary;
-                                font-size: 13px;
-                                overflow: elide;
-                                height: 20px;
-                            }
-
-                            if root.triage-source != "": Text {
-                                text: root.triage-source;
-                                color: c.secondary;
-                                font-size: 13px;
-                                overflow: elide;
-                                height: 20px;
-                            }
-                        }
-                    }
-
-                    if root.triage-show-card: Rectangle {
-                        x: (parent.width - keys-w) / 2;
-                        y: block-y + 32px + card-h + 12px;
-                        width: keys-w;
-                        height: 30px;
-
-                        for action[index] in root.triage-actions: Rectangle {
-                            x: (key-w + key-gap) * index;
-                            width: key-w;
-                            height: 30px;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: c.divider;
-                            background: action-touch.has-hover ? c.hover : transparent;
-
-                            Text {
-                                x: 4px;
-                                width: parent.width - 8px;
-                                height: parent.height;
-                                text: action;
-                                color: c.ink;
-                                font-size: 13px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            action-touch := TouchArea {
-                                clicked => {
-                                    root.triage-click(index);
-                                }
-                            }
-                        }
-                    }
-
-                    if root.triage-picker: Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: parent.height;
-
-                        TouchArea {}
-
-                        Rectangle {
-                            x: (parent.width - card-w) / 2;
-                            y: block-y + 32px;
-                            width: card-w;
-                            height: min(280px, max(36px, triage-lists.length * 36px));
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: c.divider;
-                            background: c.field;
-                            clip: true;
-
-                            ListView {
-                                for name[index] in root.triage-lists: Rectangle {
-                                    height: 36px;
-                                    background: index == root.triage-list-index ? c.selection : pick-touch.has-hover ? c.hover : transparent;
-
-                                    Text {
-                                        x: 16px;
-                                        width: parent.width - 32px;
-                                        height: parent.height;
-                                        text: name;
-                                        color: c.ink;
-                                        font-size: 14px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    pick-touch := TouchArea {
-                                        clicked => {
-                                            root.triage-pick(index);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if todo-conflict-title != "": Rectangle {
-                    y: parent.height - todo-body.conflict-h;
-                    width: parent.width;
-                    height: todo-body.conflict-h;
-
-                    Rectangle {
-                        width: parent.width;
-                        height: 1px;
-                        background: c.divider;
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 5px;
-                        padding-bottom: 5px;
-                        spacing: 8px;
-
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "待办保存冲突 " + todo-conflict-title;
-                            color: c.critical;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        Btn {
-                            text: "保留本机的版本";
-                            c: c;
-                            clicked => {
-                                root.keep-local-todo();
-                            }
-                        }
-
-                        Btn {
-                            text: "保留外部的版本";
-                            c: c;
-                            clicked => {
-                                root.keep-external-todo();
-                            }
-                        }
-                    }
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
+                c: root.c;
+                dark: root.dark;
+                escape => {
+                    root.escape();
                 }
             }
 
-            if root.error != "": Rectangle {
+            if root.visible-error != "": Rectangle {
                 x: 0px;
                 y: parent.height - 32px;
                 width: parent.width;
                 height: 32px;
 
                 Rectangle {
+                    y: 0px;
                     width: parent.width;
                     height: 1px;
                     background: c.divider;
@@ -1327,7 +389,7 @@ export component Panel inherits Window {
                     x: 20px;
                     width: parent.width - 40px;
                     height: parent.height;
-                    text: root.error;
+                    text: root.visible-error;
                     color: c.critical;
                     font-size: 13px;
                     vertical-alignment: center;

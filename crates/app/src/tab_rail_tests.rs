@@ -1,4 +1,4 @@
-//! 面板左侧标签。五个图标居中不动，名称是按钮旁的短提示。
+//! 面板左侧标签。四个图标居中不动，名称是按钮旁的短提示。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,8 +8,6 @@ use slint::platform::software_renderer::{
 };
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-
-use lanwork_core::panel::KEY_ESCAPE;
 
 use crate::{NotesPageData, Panel, ShelfGroupRow, ShelfRefRow, ShelvesPageData};
 
@@ -25,8 +23,6 @@ impl Platform for Headless {
     }
 }
 
-const TITLES: [&str; 5] = ["待办", "便签", "收纳", "应用", "设置"];
-
 fn open() -> Panel {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     window.set_size(slint::PhysicalSize::new(760, 560));
@@ -34,11 +30,11 @@ fn open() -> Panel {
         FRAME.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&window)));
     }
     let ui = Panel::new().expect("panel");
-    ui.set_tab(2);
+    ui.set_tab(1);
     ui.set_tab_titles(ModelRc::new(VecModel::from(
-        TITLES
+        lanwork_core::panel::PanelTab::ALL
             .into_iter()
-            .map(SharedString::from)
+            .map(|tab| SharedString::from(tab.title()))
             .collect::<Vec<_>>(),
     )));
     ui.set_panel_width(760.0);
@@ -160,7 +156,7 @@ fn tabs_are_icon_hit_targets_and_names_appear_on_hover_or_focus() {
         ui.on_tab_selected(move |index| selected.borrow_mut().push(index));
     }
 
-    let (x, y) = center(&ui, 1);
+    let (x, y) = center(&ui, 0);
     ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(x, y),
     });
@@ -181,7 +177,7 @@ fn tabs_are_icon_hit_targets_and_names_appear_on_hover_or_focus() {
         ui.get_tip_w()
     );
 
-    let (next_x, next_y) = center(&ui, 2);
+    let (next_x, next_y) = center(&ui, 1);
     ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(next_x, next_y),
     });
@@ -207,7 +203,7 @@ fn tabs_are_icon_hit_targets_and_names_appear_on_hover_or_focus() {
     assert_icons_stay(&ui, icons);
 
     click(&ui, x, y);
-    assert_eq!(selected.borrow().as_slice(), &[1]);
+    assert_eq!(selected.borrow().as_slice(), &[0]);
 
     // 指针还停在点过的标签上时，名称跟悬停走。键盘焦点单独测时先把指针移开。
     ui.window().dispatch_event(WindowEvent::PointerMoved {
@@ -231,12 +227,12 @@ fn tabs_are_icon_hit_targets_and_names_appear_on_hover_or_focus() {
     assert_eq!(ui.get_shown_tab_name().as_str(), "应用");
     assert_icons_stay(&ui, icons);
     assert_tip_inside(&ui);
-    assert!(selected.borrow().as_slice() == [1], "方向键不切换标签");
+    assert!(selected.borrow().as_slice() == [0], "方向键不切换标签");
 
     ui.window().dispatch_event(WindowEvent::KeyPressed {
         text: slint::platform::Key::Return.into(),
     });
-    assert_eq!(selected.borrow().as_slice(), &[1, 3]);
+    assert_eq!(selected.borrow().as_slice(), &[0, 2]);
 
     let escapes = Rc::new(RefCell::new(0));
     {
@@ -280,11 +276,11 @@ fn tab_tips_wait_out_hover_and_stay_inside_the_window() {
     }
     ui.set_panel_height(48.0);
     slint::platform::update_timers_and_animations();
-    assert_eq!(ui.get_shown_tab_name().as_str(), "待办");
+    assert_eq!(ui.get_shown_tab_name().as_str(), "便签");
     assert_tip_inside(&ui);
     assert_icons_stay(&ui, icons);
 
-    for _ in 0..4 {
+    for _ in 0..3 {
         ui.window().dispatch_event(WindowEvent::KeyPressed {
             text: slint::platform::Key::DownArrow.into(),
         });
@@ -333,7 +329,6 @@ fn shelf_group(name: &str) -> ShelfGroupRow {
     ShelfGroupRow {
         name: name.into(),
         count: 3,
-        todo: slint::SharedString::default(),
         checked: false,
     }
 }
@@ -361,7 +356,7 @@ fn rail_tooltip_shots() {
     std::fs::create_dir_all(&dir).expect("shot dir");
     let ui = open();
     ui.set_dark(false);
-    ui.set_tab(2);
+    ui.set_tab(1);
     let shelves = ui.global::<ShelvesPageData>();
     shelves.set_groups(slint::ModelRc::new(slint::VecModel::from(vec![
         shelf_group("资料"),
@@ -385,7 +380,7 @@ fn rail_tooltip_shots() {
     assert_eq!(ui.get_shown_tab_name().as_str(), "");
     paint(&format!("{dir}/idle.ppm"));
 
-    let (x, y) = center(&ui, 2);
+    let (x, y) = center(&ui, 1);
     ui.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(x, y),
     });
@@ -426,7 +421,7 @@ fn rail_escape_follows_the_panel_dismiss_order() {
         ui.on_escape(move || escapes.set(escapes.get() + 1));
     }
 
-    ui.set_tab(1);
+    ui.set_tab(0);
     let notes = ui.global::<NotesPageData>();
     notes.set_selecting(true);
     let note_selecting = Rc::new(Cell::new(true));
@@ -440,7 +435,7 @@ fn rail_escape_follows_the_panel_dismiss_order() {
     assert_eq!(escapes.get(), 0, "便签多选时侧栏 Esc 不收起");
     notes.set_selecting(false);
 
-    ui.set_tab(2);
+    ui.set_tab(1);
     ui.invoke_focus_tabs();
     let shelves = ui.global::<ShelvesPageData>();
     let steps = Rc::new(RefCell::new(Vec::new()));
@@ -549,50 +544,14 @@ fn rail_escape_follows_the_panel_dismiss_order() {
 
     press_escape(&ui);
     assert_eq!(escapes.get(), 1, "各层都清掉之后 Esc 才收起");
-
-    ui.set_tab(0);
-    ui.set_triage_open(true);
-    let keys = Rc::new(RefCell::new(Vec::new()));
-    {
-        let keys = Rc::clone(&keys);
-        let weak = ui.as_weak();
-        ui.on_triage_key(move |code, _modified| {
-            keys.borrow_mut().push(code);
-            if code == KEY_ESCAPE
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.set_triage_open(false);
-            }
-            true
-        });
-    }
-    ui.invoke_focus_tabs();
-    let escapes_before = escapes.get();
-    press_escape(&ui);
-    assert_eq!(keys.borrow().as_slice(), [KEY_ESCAPE]);
-    assert!(!ui.get_triage_open(), "侧栏上的一次 Esc 退出处理模式");
-    assert_eq!(escapes.get(), escapes_before);
     press_escape_repeat(&ui);
-    press_escape_repeat(&ui);
-    assert_eq!(escapes.get(), escapes_before, "按住 Esc 的重复不收起");
+    assert_eq!(escapes.get(), 1, "长按 Esc 不重复收起");
     ui.window().dispatch_event(WindowEvent::KeyReleased {
         text: slint::platform::Key::Escape.into(),
     });
     press_escape(&ui);
-    assert_eq!(escapes.get(), escapes_before + 1, "松开后再按才收起");
-
+    assert_eq!(escapes.get(), 2);
     let source = include_str!("../ui/panel.slint");
-    let escape_fn = source
-        .split("function panel-escape")
-        .nth(1)
-        .expect("panel-escape")
-        .split("function triage-code")
-        .next()
-        .expect("panel-escape body");
-    let preedit = escape_fn.find("preedit-text").expect("组字检查");
-    let call = escape_fn.find("triage-handle").expect("triage-handle");
-    let hide = escape_fn.find("root.escape()").expect("收起");
-    assert!(preedit < call && call < hide, "组字中的 Esc 先交还输入法");
     let rail = source.split("rail := FocusScope").nth(1).expect("rail");
     let rail_keys = rail.split("key-pressed").nth(1).expect("rail keys");
     let rail_keys = rail_keys.split("TouchArea").next().unwrap_or(rail_keys);

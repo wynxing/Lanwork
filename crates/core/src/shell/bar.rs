@@ -252,7 +252,6 @@ pub fn group_label(group: SearchGroup) -> &'static str {
     match group {
         SearchGroup::Browser => "浏览器",
         SearchGroup::Application => "应用",
-        SearchGroup::Todo => "待办",
         SearchGroup::Note => "便签",
         SearchGroup::Shelf => "收纳",
         SearchGroup::File => "文件",
@@ -384,7 +383,7 @@ impl EnterChord {
     }
 }
 
-/// 一条结果上的一次动作。待办和便签的落点属于面板和便签悬浮窗。
+/// 一条结果上的一次动作。便签的落点属于面板和便签悬浮窗。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowAction {
     /// 用 Windows Shell 打开。
@@ -397,8 +396,6 @@ pub enum RowAction {
     OpenFolder(PathBuf),
     /// 从搜索结果里隐藏这个应用。键是启动目标的去重键。
     HideApp { key: String },
-    /// 打开面板、切到待办并定位该条。
-    PanelTodo { list_id: String, item_id: String },
     /// 打开面板、切到便签并打开该篇。
     PanelNote { id: String },
     /// 悬浮该便签。
@@ -657,7 +654,6 @@ pub fn result_menu(detail: &RowDetail) -> Option<Vec<ResultMenuItem>> {
             enabled: text_usable(url),
         }]),
         RowDetail::Browser { .. }
-        | RowDetail::Todo { .. }
         | RowDetail::WebSearch { .. }
         | RowDetail::PathTimeout
         | RowDetail::PathUnavailable => None,
@@ -907,10 +903,6 @@ pub fn row_action(detail: &RowDetail, chord: EnterChord) -> Option<RowAction> {
         (RowDetail::File { path } | RowDetail::Folder { path }, EnterChord::Ctrl) => {
             parent_folder(path).map(RowAction::OpenFolder)
         }
-        (RowDetail::Todo { list_id, item_id }, EnterChord::Plain) => Some(RowAction::PanelTodo {
-            list_id: list_id.clone(),
-            item_id: item_id.clone(),
-        }),
         (RowDetail::Note { id }, EnterChord::Plain) => {
             Some(RowAction::PanelNote { id: id.clone() })
         }
@@ -1258,7 +1250,6 @@ mod tests {
         for group in [
             SearchGroup::Browser,
             SearchGroup::Application,
-            SearchGroup::Todo,
             SearchGroup::Note,
         ] {
             assert!(!location_always_shown(group));
@@ -1277,14 +1268,13 @@ mod tests {
             [
                 SearchGroup::Browser,
                 SearchGroup::Application,
-                SearchGroup::Todo,
                 SearchGroup::Note,
                 SearchGroup::Shelf,
                 SearchGroup::File,
                 SearchGroup::Folder,
             ]
             .map(group_label),
-            ["浏览器", "应用", "待办", "便签", "收纳", "文件", "文件夹"]
+            ["浏览器", "应用", "便签", "收纳", "文件", "文件夹"]
         );
     }
 
@@ -1294,7 +1284,7 @@ mod tests {
         let (offsets, height) = row_offsets(&[
             SearchGroup::Application,
             SearchGroup::Application,
-            SearchGroup::Todo,
+            SearchGroup::Note,
             SearchGroup::File,
         ]);
         assert_eq!(offsets, vec![6, 54, 112, 170]);
@@ -1886,7 +1876,7 @@ mod tests {
     }
 
     #[test]
-    fn files_folders_browser_todo_note() {
+    fn files_folders_browser_note() {
         let file = RowDetail::File {
             path: "C:/Docs/a.txt".to_owned(),
         };
@@ -1926,19 +1916,6 @@ mod tests {
         assert_eq!(row_action(&browser, EnterChord::Ctrl), None);
         assert_eq!(group_label(SearchGroup::Browser), "浏览器");
         assert_eq!(match_span("打开网址", "cursor.com"), None);
-
-        let todo = RowDetail::Todo {
-            list_id: "l".to_owned(),
-            item_id: "i".to_owned(),
-        };
-        assert_eq!(
-            row_action(&todo, EnterChord::Plain),
-            Some(RowAction::PanelTodo {
-                list_id: "l".to_owned(),
-                item_id: "i".to_owned()
-            })
-        );
-        assert_eq!(row_action(&todo, EnterChord::Ctrl), None);
 
         let note = RowDetail::Note { id: "n".to_owned() };
         assert_eq!(
@@ -2270,13 +2247,6 @@ mod tests {
         assert_eq!(
             (web[0].action, web[0].label, web[0].hint),
             (ResultMenuAction::CopyUrl, "复制网址", "Alt+1")
-        );
-        assert!(
-            result_menu(&RowDetail::Todo {
-                list_id: "l".into(),
-                item_id: "i".into(),
-            })
-            .is_none()
         );
         assert!(result_menu(&RowDetail::PathTimeout).is_none());
         assert!(result_menu(&RowDetail::PathUnavailable).is_none());

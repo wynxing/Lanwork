@@ -90,46 +90,30 @@ fn match_arm_calls(source: &str, arm_head: &str, expected: &str) -> bool {
     body.contains(expected)
 }
 
-fn check_notification_init_contract(
-    host: &str,
-    remind: &str,
-    toast: &str,
-    platform: &str,
-    runtime: &str,
-) {
+fn check_notification_init_contract(host: &str, toast: &str, platform: &str, runtime: &str) {
     let panel_pos = host
         .find("panel::install(")
         .expect("host.rs should install panel");
     let toast_pos = host
         .find("crate::toast::install(store.clone(), installed);")
         .expect("host.rs should install general notifications");
-    let remind_pos = host
-        .find("crate::remind::install(todos.clone(), config.clone(), store.clone());")
-        .expect("host.rs should install todo reminders");
-    assert!(
-        panel_pos < toast_pos && toast_pos < remind_pos,
-        "panel must install before toast, and toast before remind"
-    );
-    assert!(host.contains("crate::platform::take_activator_error()"));
-
-    for forbidden in [
-        "toast::prepare",
-        "toast::take_runtime_error",
-        "toast::flush_pending",
-        "request_resume_activator",
-    ] {
-        assert!(
-            !remind.contains(forbidden),
-            "remind.rs should not own {forbidden}"
-        );
+    assert!(panel_pos < toast_pos);
+    for source in [host, platform, toast] {
+        assert!(!source.contains("remind::"));
+        assert!(!source.contains("todo_float::"));
     }
+    assert!(!host.contains("overdue_count("));
+    assert!(host.contains("tray_icon_marked(0, update)"));
+    assert!(host.contains("crate::platform::take_activator_error()"));
 
     assert!(toast.contains("pub(crate) fn install(store: Store, installed: bool)"));
     assert!(!toast.contains("pub(crate) fn prepare("));
     assert!(toast.contains("static INSTALLED: AtomicBool"));
     assert!(toast.contains("static RESUMED: Cell<bool>"));
     assert!(toast.contains("fn flush_runtime_errors()"));
-    assert!(toast.contains("fn drain_if_ready<T>"));
+    assert!(!toast.contains("open_from_notification"));
+    assert!(!toast.contains("toast_launch("));
+    assert!(!toast.contains("DueReminder"));
     assert!(toast.contains("request_resume_activator"));
     assert!(toast.contains("0xE8E9_EF84_55BA_4A0C_B4DC_9F9F_4A28_068D"));
     assert!(toast.contains("REGCLS_SUSPENDED"));
@@ -171,7 +155,7 @@ fn check_notification_init_contract(
         .split("fn flush_notes(")
         .nth(1)
         .expect("flush_notes")
-        .split("fn host_todos(")
+        .split("fn quiet_now(")
         .next()
         .expect("flush_notes body");
     assert!(flush.contains("if quiet {"));
@@ -182,11 +166,10 @@ fn check_notification_init_contract(
 #[test]
 fn general_notification_init_is_decoupled_from_todo_reminders() {
     let host = include_str!("../src/host.rs");
-    let remind = include_str!("../src/remind.rs");
     let toast = include_str!("../src/toast.rs");
     let platform = include_str!("../src/platform.rs");
     let runtime = include_str!("../src/tool_runtime.rs");
-    check_notification_init_contract(host, remind, toast, platform, runtime);
+    check_notification_init_contract(host, toast, platform, runtime);
 }
 
 #[test]

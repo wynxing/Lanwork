@@ -83,7 +83,7 @@ pub struct IconKey {
     pub index: i32,
 }
 
-/// 一条可见结果。`location` 是选中后的路径、清单名或正文行；没有时为空字符串。
+/// 一条可见结果。`location` 是选中后的路径或正文行；没有时为空字符串。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRow {
     pub group: SearchGroup,
@@ -103,10 +103,6 @@ pub enum RowDetail {
         url: String,
     },
     App(AppHit),
-    Todo {
-        list_id: String,
-        item_id: String,
-    },
     Note {
         id: String,
     },

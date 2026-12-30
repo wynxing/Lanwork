@@ -34,7 +34,7 @@ fn open() -> Panel {
     window.set_size(slint::PhysicalSize::new(760, 560));
     let ui = Panel::new().expect("panel");
     ui.set_dark(false);
-    ui.set_tab(1);
+    ui.set_tab(0);
     let data = ui.global::<NotesPageData>();
     data.set_rows(ModelRc::new(VecModel::from(vec![
         row("采购", false),
@@ -246,4 +246,22 @@ fn releasing_outside_the_pressed_row_does_not_activate_it() {
     data.set_selecting(false);
     refresh(&data);
     release_outside_does_not_activate(&ui, &data, &rows, "回收站");
+}
+
+#[test]
+fn default_notes_page_keeps_hotkey_warning_after_transient_errors_clear() {
+    let ui = open();
+    let height = ui.get_shelf_zone_h();
+    let warning = "搜索条热键已被占用";
+    ui.set_hotkey_error(warning.into());
+    ui.set_error(Default::default());
+    assert_eq!(ui.get_visible_error().as_str(), warning);
+    assert!((ui.get_shelf_zone_h() - (height - 32.0)).abs() < 0.01);
+    ui.set_error("便签服务没有打开".into());
+    assert_eq!(ui.get_visible_error().as_str(), "便签服务没有打开");
+    ui.set_error(Default::default());
+    assert_eq!(ui.get_visible_error().as_str(), warning);
+    ui.set_hotkey_error(Default::default());
+    assert!(ui.get_visible_error().is_empty());
+    assert!((ui.get_shelf_zone_h() - height).abs() < 0.01);
 }

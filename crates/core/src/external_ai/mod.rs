@@ -1,12 +1,13 @@
-//! 外部 AI。本机回环上的 MCP，只改待办和便签。
+//! 外部 AI。本机回环上的 MCP，保留 6 个便签工具。
 //!
 //! 开关默认关。关着时不监听。每个客户端单独一把 token，磁盘上只存哈希。
-//! 授权文件不进入导出和备份。写入走待办命令和便签命令。
+//! 授权文件不进入导出和备份。9 个历史待办工具已停用，不再读取或改写待办；
+//! 便签写入仍走便签命令与修订号冲突校验。
 
 mod http;
 mod tools;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,6 @@ use crate::notes::NoteCommands;
 use crate::storage::{
     self, Error as StorageError, IoAction, Store, is_supported_schema, lock_mutex,
 };
-use crate::todos::{TodoCommands, TodoError, TodoPatch};
 
 pub use http::DEFAULT_PORT;
 
@@ -33,7 +33,6 @@ const MAX_NAME_CHARS: usize = 80;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     Clients,
-    Conflict,
 }
 
 /// 已授权的客户端。没有 token。
@@ -42,14 +41,6 @@ pub struct ClientView {
     pub id: String,
     pub name: String,
     pub connected: bool,
-}
-
-/// 还没选定的外部提交。名称是先到的那个客户端。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConflictView {
-    pub id: String,
-    pub title: String,
-    pub client: String,
 }
 
 /// 授权刚完成时交还的原文。调用方只展示这一次，本结构不进入日志。
@@ -100,23 +91,6 @@ struct ClientRecord {
     created_at: i64,
 }
 
-#[derive(Debug, Clone)]
-enum PendingOp {
-    Update(TodoPatch),
-    Complete,
-    Uncomplete,
-    Delete,
-    Restore,
-}
-
-#[derive(Debug, Clone)]
-struct Pending {
-    id: String,
-    title: String,
-    client: String,
-    op: PendingOp,
-}
-
 struct LiveSession {
     client_id: String,
     seen: Instant,
@@ -131,15 +105,10 @@ struct FileState {
 
 struct Shared {
     store: Store,
-    todos: TodoCommands,
     notes: Option<NoteCommands>,
     file: Mutex<FileState>,
     sessions: Mutex<HashMap<String, LiveSession>>,
     inflight: Mutex<HashMap<String, usize>>,
-    dirty: Arc<Mutex<HashSet<String>>>,
-    pending: Arc<Mutex<VecDeque<Pending>>>,
-    /// 测试在替换正式文件之前调用，用来模拟这一刻才出现的未写盘修改。
-    replace_probe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     listeners: Mutex<Vec<Sender<Notice>>>,
     enabled: AtomicBool,
     port: AtomicU16,
@@ -163,30 +132,21 @@ pub struct ExternalAi {
 }
 
 impl ExternalAi {
-    pub fn open(store: Store, todos: TodoCommands, notes: Option<NoteCommands>) -> Self {
-        Self::open_at(store, todos, notes, DEFAULT_PORT)
+    pub fn open(store: Store, notes: Option<NoteCommands>) -> Self {
+        Self::open_at(store, notes, DEFAULT_PORT)
     }
 
     /// `port` 为启动时尝试绑定的端口。绑定失败时保留文件里的开关。
-    pub fn open_at(
-        store: Store,
-        todos: TodoCommands,
-        notes: Option<NoteCommands>,
-        port: u16,
-    ) -> Self {
+    pub fn open_at(store: Store, notes: Option<NoteCommands>, port: u16) -> Self {
         let file = load_file(&store);
         let enabled = file.enabled && !file.refused;
         let ai = Self {
             shared: Arc::new(Shared {
                 store,
-                todos,
                 notes,
                 file: Mutex::new(file),
                 sessions: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(HashMap::new()),
-                dirty: Arc::new(Mutex::new(HashSet::new())),
-                pending: Arc::new(Mutex::new(VecDeque::new())),
-                replace_probe: Mutex::new(None),
                 listeners: Mutex::new(Vec::new()),
                 enabled: AtomicBool::new(false),
                 port: AtomicU16::new(0),
@@ -372,65 +332,11 @@ impl ExternalAi {
         Ok(())
     }
 
-    /// 待办页上还没选定的冲突。按出现顺序，先来的在前。
-    #[must_use]
-    pub fn conflicts(&self) -> Vec<ConflictView> {
-        lock_mutex(&self.shared.pending)
-            .iter()
-            .map(|pending| ConflictView {
-                id: pending.id.clone(),
-                title: pending.title.clone(),
-                client: pending.client.clone(),
-            })
-            .collect()
-    }
-
-    /// 丢掉外部这次提交，不写盘。
-    pub fn keep_local(&self, id: &str) {
-        lock_mutex(&self.shared.pending).retain(|pending| pending.id != id);
-        self.notify(Notice::Conflict);
-    }
-
-    /// 把外部提交的字段写下去。省略的字段保持磁盘上现在的值。
-    ///
-    /// 这是用户已经看见提示之后的选择。开关关掉或 token 撤销之后仍然写。
-    pub fn keep_external(&self, id: &str) -> Result<(), String> {
-        let pending = lock_mutex(&self.shared.pending)
-            .iter()
-            .find(|pending| pending.id == id)
-            .cloned();
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let result = apply_pending(&self.shared, &pending);
-        if result.is_ok() {
-            lock_mutex(&self.shared.pending).retain(|item| item.id != id);
-            self.notify(Notice::Conflict);
-        }
-        result
-    }
-
-    /// 本机还没写盘的待办。外部再改这些 id 时不覆盖。
-    pub fn set_dirty(&self, ids: HashSet<String>) {
-        *lock_mutex(&self.shared.dirty) = ids;
-    }
-
-    #[must_use]
-    pub fn is_dirty(&self, id: &str) -> bool {
-        self.shared.dirty(id)
-    }
-
     /// 测试把会话空闲改短。正式路径是 60 秒。
     #[cfg(test)]
     pub fn set_session_idle(&self, idle: Duration) {
         let millis = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
         self.shared.session_idle_ms.store(millis, Ordering::Release);
-    }
-
-    /// 测试在向前替换正式文件之前插入动作。回滚和修复不调用它。
-    #[cfg(test)]
-    pub fn set_replace_probe(&self, probe: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *lock_mutex(&self.shared.replace_probe) = probe;
     }
 
     /// 停掉监听。测试在临时目录删掉之前调用。
@@ -509,8 +415,7 @@ impl Shared {
         };
         self.bump_inflight(&client_id, 1);
         self.notify(Notice::Clients);
-        let name = self.client_name(&client_id);
-        let result = tools::call(self, &name, tool, args);
+        let result = tools::call(self, tool, args);
         self.bump_inflight(&client_id, -1);
         self.notify(Notice::Clients);
         result
@@ -585,107 +490,6 @@ impl Shared {
         sessions.retain(|_, session| session.seen.elapsed() < idle);
         sessions.len() != before
     }
-
-    fn client_name(&self, id: &str) -> String {
-        lock_mutex(&self.file)
-            .clients
-            .iter()
-            .find(|client| client.id == id)
-            .map(|client| client.name.clone())
-            .unwrap_or_default()
-    }
-
-    fn store_conflict(&self, id: &str, title: &str, client: &str, op: PendingOp) {
-        let mut pending = lock_mutex(&self.pending);
-        if pending.iter().any(|item| item.id == id) {
-            return;
-        }
-        pending.push_back(Pending {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            client: client.to_owned(),
-            op,
-        });
-        drop(pending);
-        self.notify(Notice::Conflict);
-    }
-
-    /// 每一次向前替换之前再看一次未写盘的修改。看见了就不替换。
-    ///
-    /// 一次写入里前面已经换过的文件，由待办服务写回操作前的内容。那次回写和修复不走这个检查。
-    fn guarded_todo<T>(
-        &self,
-        id: &str,
-        body: impl FnOnce() -> Result<T, TodoError>,
-    ) -> Result<T, TodoError> {
-        if self.dirty(id) || self.conflict_pending(id) {
-            return Err(TodoError::Conflict { id: id.to_owned() });
-        }
-        let tripped = Arc::new(AtomicBool::new(false));
-        let tripped_hook = Arc::clone(&tripped);
-        let dirty = Arc::clone(&self.dirty);
-        let pending = Arc::clone(&self.pending);
-        let item = id.to_owned();
-        let probe = lock_mutex(&self.replace_probe).clone();
-        let hook = Arc::new(move || {
-            if let Some(probe) = probe.as_ref() {
-                probe();
-            }
-            let blocked = lock_mutex(&dirty).contains(&item)
-                || lock_mutex(&pending)
-                    .iter()
-                    .any(|pending| pending.id == item);
-            if blocked {
-                tripped_hook.store(true, Ordering::Release);
-            }
-            !blocked
-        });
-        crate::storage::set_before_replace(Some(hook));
-        let _clear = ReplaceHook;
-        let result = body();
-        drop(_clear);
-        if tripped.load(Ordering::Acquire) {
-            return Err(TodoError::Conflict { id: id.to_owned() });
-        }
-        result
-    }
-
-    fn todo_title(&self, id: &str) -> String {
-        self.todos
-            .item(id)
-            .map(|stored| stored.item.title)
-            .unwrap_or_else(|_| id.to_owned())
-    }
-
-    fn dirty(&self, id: &str) -> bool {
-        lock_mutex(&self.dirty).contains(id)
-    }
-
-    fn conflict_pending(&self, id: &str) -> bool {
-        lock_mutex(&self.pending).iter().any(|item| item.id == id)
-    }
-}
-
-struct ReplaceHook;
-
-impl Drop for ReplaceHook {
-    fn drop(&mut self) {
-        crate::storage::set_before_replace(None);
-    }
-}
-
-fn apply_pending(shared: &Shared, pending: &Pending) -> Result<(), String> {
-    let result = match &pending.op {
-        PendingOp::Update(patch) => shared
-            .todos
-            .apply_patch(&pending.id, None, patch.clone())
-            .map(|_| ()),
-        PendingOp::Complete => shared.todos.complete_item(&pending.id),
-        PendingOp::Uncomplete => shared.todos.uncomplete_item(&pending.id),
-        PendingOp::Delete => shared.todos.soft_delete(&pending.id),
-        PendingOp::Restore => shared.todos.restore(&pending.id),
-    };
-    result.map_err(|err| tools::todo_message(&err))
 }
 
 fn normalize_name(name: &str) -> Result<String, ExternalAiError> {
@@ -934,10 +738,9 @@ mod tests {
             local_app_data: temp.path().join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
-        let ai = ExternalAi::open(store, todos, Some(notes));
+        let ai = ExternalAi::open(store, Some(notes));
         (temp, ai)
     }
 
@@ -971,173 +774,88 @@ mod tests {
         assert!(text.contains(&token_hash(&issued.token)));
         let created = ai
             .shared
-            .invoke(&issued.token, "create_todo", &json!({ "title": "买菜" }))
+            .invoke(
+                &issued.token,
+                "create_note",
+                &json!({ "title": "买菜", "body": "西红柿" }),
+            )
             .unwrap();
         assert_eq!(created["title"], "买菜");
         assert_eq!(created["revision"], 1);
         ai.revoke(&issued.id).unwrap();
         let denied = ai.shared.invoke(
             &issued.token,
-            "create_todo",
-            &json!({ "title": "不该写下" }),
+            "create_note",
+            &json!({ "title": "不该写下", "body": "" }),
         );
         assert_eq!(denied.unwrap_err(), "未授权");
-        let lists = ai.shared.todos.lists().unwrap();
-        let titles: Vec<_> = lists
-            .iter()
-            .flat_map(|list| list.items.iter().map(|item| item.title.as_str()))
+        let titles: Vec<_> = ai
+            .shared
+            .notes
+            .as_ref()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(|note| note.title)
             .collect();
         assert_eq!(titles, ["买菜"]);
         ai.shutdown();
     }
 
     #[test]
-    fn dirty_or_stale_revision_does_not_write_until_keep_external() {
-        let (_temp, ai) = opened();
-        ai.set_enabled_at(true, 0).unwrap();
-        let issued = ai.authorize("Cursor").unwrap();
-        let created = ai
-            .shared
-            .invoke(&issued.token, "create_todo", &json!({ "title": "本机" }))
-            .unwrap();
-        let id = created["id"].as_str().unwrap().to_owned();
-        ai.set_dirty(HashSet::from([id.clone()]));
-        let conflict = ai.shared.invoke(
-            &issued.token,
-            "update_todo",
-            &json!({ "id": id, "revision": 1, "title": "外部一" }),
-        );
-        assert_eq!(conflict.unwrap_err(), format!("待办保存冲突：{id}"));
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "本机");
-        assert_eq!(ai.conflicts()[0].client, "Cursor");
-        let again = ai.shared.invoke(
-            &issued.token,
-            "update_todo",
-            &json!({ "id": id, "revision": 1, "title": "外部二" }),
-        );
-        assert_eq!(again.unwrap_err(), format!("待办保存冲突：{id}"));
-        ai.set_dirty(HashSet::new());
-        ai.keep_external(&id).unwrap();
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "外部一");
-        let stale = ai.shared.invoke(
-            &issued.token,
-            "update_todo",
-            &json!({ "id": id, "revision": 1, "title": "外部三" }),
-        );
-        assert_eq!(stale.unwrap_err(), format!("待办保存冲突：{id}"));
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "外部一");
-        ai.keep_local(&id);
-        assert!(ai.conflicts().is_empty());
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "外部一");
-        ai.shutdown();
-    }
-
-    #[test]
-    fn a_keystroke_during_replace_conflicts_and_leaves_the_file() {
-        let (_temp, ai) = opened();
-        ai.set_enabled_at(true, 0).unwrap();
-        let issued = ai.authorize("Claude").unwrap();
-        let created = ai
-            .shared
-            .invoke(&issued.token, "create_todo", &json!({ "title": "本机" }))
-            .unwrap();
-        let id = created["id"].as_str().unwrap().to_owned();
-        let list_id = created["listId"].as_str().unwrap();
-        let path = ai
-            .shared
-            .store
-            .data_dir()
-            .join("todos")
-            .join(format!("{list_id}.json"));
-        let before = std::fs::read(&path).unwrap();
-        let marker = ai.clone();
-        let marked = id.clone();
-        ai.set_replace_probe(Some(Arc::new(move || {
-            marker.set_dirty(HashSet::from([marked.clone()]));
-        })));
-        let conflict = ai.shared.invoke(
-            &issued.token,
-            "update_todo",
-            &json!({ "id": id, "revision": 1, "title": "外部" }),
-        );
-        assert_eq!(conflict.unwrap_err(), format!("待办保存冲突：{id}"));
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "本机");
-        assert_eq!(ai.conflicts()[0].client, "Claude");
-        ai.set_replace_probe(None);
-        ai.shutdown();
-    }
-
-    #[test]
-    fn a_keystroke_during_the_second_replace_of_a_move_restores_both_files() {
-        let (_temp, ai) = opened();
-        ai.set_enabled_at(true, 0).unwrap();
-        let issued = ai.authorize("Claude").unwrap();
-        let source = ai.shared.todos.create_list("来源").unwrap();
-        let target = ai.shared.todos.create_list("目标").unwrap();
-        let created = ai
-            .shared
-            .invoke(
-                &issued.token,
-                "create_todo",
-                &json!({ "title": "本机", "listId": source }),
+    fn retired_todo_tools_error_after_auth_and_preserve_existing_todos() {
+        let temp = crate::storage::test_temp::TempDir::new();
+        let store = Store::open(StorePaths {
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+            user_profile: temp.path().join("profile"),
+            local_app_data: temp.path().join("local"),
+        })
+        .unwrap();
+        let todos = TodoCommands::open(store.clone());
+        todos.boot().unwrap();
+        let inbox = todos.ensure_inbox().unwrap();
+        let id = todos
+            .create_item(
+                &inbox,
+                crate::todos::NewTodo {
+                    title: "历史待办".to_owned(),
+                    due: None,
+                    remind_at: None,
+                    recurrence: None,
+                    source: None,
+                },
             )
             .unwrap();
-        let id = created["id"].as_str().unwrap().to_owned();
-        let revision = created["revision"].as_u64().unwrap();
-        let dir = ai.shared.store.data_dir().join("todos");
-        let source_path = dir.join(format!("{source}.json"));
-        let target_path = dir.join(format!("{target}.json"));
-        let source_before = std::fs::read(&source_path).unwrap();
-        let target_before = std::fs::read(&target_path).unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_probe = Arc::clone(&hits);
-        let marker = ai.clone();
-        let marked = id.clone();
-        ai.set_replace_probe(Some(Arc::new(move || {
-            if hits_probe.fetch_add(1, Ordering::SeqCst) == 1 {
-                marker.set_dirty(HashSet::from([marked.clone()]));
-            }
-        })));
-        let conflict = ai.shared.invoke(
-            &issued.token,
-            "update_todo",
-            &json!({ "id": id, "revision": revision, "listId": target }),
-        );
-        assert_eq!(conflict.unwrap_err(), format!("待办保存冲突：{id}"));
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
-        assert_eq!(std::fs::read(&target_path).unwrap(), target_before);
-        let stored = ai.shared.todos.item(&id).unwrap();
-        assert_eq!(stored.list_id, source);
-        assert_eq!(stored.item.title, "本机");
-        ai.set_replace_probe(None);
-        ai.shutdown();
-    }
-
-    #[test]
-    fn keep_external_still_writes_after_the_switch_is_off() {
-        let (_temp, ai) = opened();
+        let todo_path = store.data_dir().join("todos").join(format!("{inbox}.json"));
+        let before = std::fs::read(&todo_path).unwrap();
+        let notes = NoteCommands::open(store.clone()).unwrap();
+        let ai = ExternalAi::open(store, Some(notes));
         ai.set_enabled_at(true, 0).unwrap();
         let issued = ai.authorize("Claude").unwrap();
-        let created = ai
-            .shared
-            .invoke(&issued.token, "create_todo", &json!({ "title": "本机" }))
-            .unwrap();
-        let id = created["id"].as_str().unwrap().to_owned();
-        ai.set_dirty(HashSet::from([id.clone()]));
-        let conflict = ai.shared.invoke(
-            &issued.token,
+        for name in [
+            "list_lists",
+            "list_todos",
+            "get_todo",
+            "create_todo",
             "update_todo",
-            &json!({ "id": id, "revision": 1, "title": "外部" }),
-        );
-        assert!(conflict.unwrap_err().starts_with("待办保存冲突"));
-        ai.set_enabled(false).unwrap();
-        ai.revoke(&issued.id).unwrap();
-        ai.set_dirty(HashSet::new());
-        ai.keep_external(&id).unwrap();
-        assert_eq!(ai.shared.todos.item(&id).unwrap().item.title, "外部");
-        assert!(ai.conflicts().is_empty());
+            "complete_todo",
+            "uncomplete_todo",
+            "delete_todo",
+            "restore_todo",
+        ] {
+            let err = ai
+                .shared
+                .invoke(&issued.token, name, &json!({ "id": id, "revision": 1 }))
+                .unwrap_err();
+            assert_eq!(err, tools::TODO_API_RETIRED, "{name}");
+            let denied = ai
+                .shared
+                .invoke("lw_bad", name, &json!({ "id": id, "revision": 1 }))
+                .unwrap_err();
+            assert_eq!(denied, "未授权", "{name}");
+        }
+        assert_eq!(std::fs::read(&todo_path).unwrap(), before);
         ai.shutdown();
     }
 
@@ -1151,8 +869,7 @@ mod tests {
             local_app_data: temp.path().join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         std::fs::create_dir_all(store.data_dir()).unwrap();
         std::fs::write(
@@ -1162,7 +879,7 @@ mod tests {
         .unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let ai = ExternalAi::open_at(store, todos, Some(notes), port);
+        let ai = ExternalAi::open_at(store, Some(notes), port);
         assert!(ai.enabled());
         assert!(ai.unavailable());
         assert!(ai.port().is_none());

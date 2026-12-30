@@ -12,6 +12,7 @@ mod float_stack;
 mod note_edit;
 mod note_page;
 mod note_select;
+mod safe_import;
 mod settings_page;
 mod shelf_dnd;
 mod shelf_page;
@@ -68,12 +69,23 @@ pub use tool_install::{
 };
 pub(crate) use tool_install::{canonical_storage, card_bytes};
 
+pub use safe_import::{
+    SafeImportConfirmOutcome, SafeImportError, SafeImportLine, SafeImportPreviewView,
+    SafeImportResultView, SafeImportState, SafeImportView, is_stale_preview_error,
+    rollback_display_path, safe_import_error_category, safe_import_preview_view,
+    safe_import_result_view, sanitize_backup_error_for_ui, sanitize_post_import_error,
+};
 pub use settings_page::{
-    HOT_CORNER_CHOICES, SettingsRows, StartupChange, THEME_CHOICES, WEB_ENGINE_CHOICES,
-    change_hot_corner, change_launch_at_startup, change_quiet_hours, change_snooze_days,
-    change_theme, change_web_search_engine, hot_corner_at, hot_corner_index, hot_corner_title,
-    hot_corner_titles, parse_snooze_days, settings_rows, startup_error_text, theme_at, theme_index,
-    theme_title, theme_titles, web_engine_at, web_engine_index, web_engine_titles,
+    HOT_CORNER_CHOICES, LEGACY_TODO_CHECKING, LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL,
+    LEGACY_TODO_ZIP_IDLE, LegacyTodoSource, LegacyTodoStartFailure, LegacyTodoState,
+    LegacyTodoStatus, LegacyTodoView, SettingsRows, StartupChange, THEME_CHOICES,
+    WEB_ENGINE_CHOICES, change_hot_corner, change_launch_at_startup, change_quiet_hours,
+    change_snooze_days, change_theme, change_web_search_engine, hot_corner_at, hot_corner_index,
+    hot_corner_title, hot_corner_titles, legacy_todo_error_category, legacy_todo_error_status,
+    legacy_todo_export_error_log, legacy_todo_export_status, legacy_todo_filename,
+    legacy_todo_has_local_data, legacy_todo_inspect_status, legacy_todo_start_failure_log,
+    parse_snooze_days, settings_rows, startup_error_text, theme_at, theme_index, theme_title,
+    theme_titles, web_engine_at, web_engine_index, web_engine_titles,
 };
 pub use shelf_dnd::{
     DragContinue, DropZone, EFFECT_COPY, EFFECT_LINK, EFFECT_MOVE, EFFECT_NONE, OUTGOING_EFFECTS,
@@ -112,11 +124,10 @@ pub const PANEL_HEIGHT: u32 = 560;
 /// 面板与工作区边缘至少留出的逻辑像素。
 pub const PANEL_MARGIN: u32 = 24;
 
-/// 面板的五个标签，顺序固定。
+/// 面板的四个标签，顺序固定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanelTab {
     #[default]
-    Todo,
     Notes,
     Shelves,
     Apps,
@@ -124,18 +135,11 @@ pub enum PanelTab {
 }
 
 impl PanelTab {
-    pub const ALL: [Self; 5] = [
-        Self::Todo,
-        Self::Notes,
-        Self::Shelves,
-        Self::Apps,
-        Self::Settings,
-    ];
+    pub const ALL: [Self; 4] = [Self::Notes, Self::Shelves, Self::Apps, Self::Settings];
 
     #[must_use]
     pub fn title(self) -> &'static str {
         match self {
-            Self::Todo => "待办",
             Self::Notes => "便签",
             Self::Shelves => "收纳",
             Self::Apps => "应用",
@@ -187,12 +191,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tabs_are_in_the_fixed_order_with_todo_as_default() {
+    fn tabs_are_in_the_fixed_order_with_notes_as_default() {
         assert_eq!(
             PanelTab::ALL.map(PanelTab::title),
-            ["待办", "便签", "收纳", "应用", "设置"]
+            ["便签", "收纳", "应用", "设置"]
         );
-        assert_eq!(PanelTab::default(), PanelTab::Todo);
+        assert_eq!(PanelTab::default(), PanelTab::Notes);
         assert!(PanelTab::ALL.iter().all(|tab| tab.title() != "扩展"));
         for (index, tab) in PanelTab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), index);
@@ -202,7 +206,7 @@ mod tests {
             );
         }
         assert_eq!(PanelTab::from_index(-1), None);
-        assert_eq!(PanelTab::from_index(5), None);
+        assert_eq!(PanelTab::from_index(4), None);
     }
 
     #[test]

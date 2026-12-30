@@ -60,7 +60,7 @@ impl Harness {
         let todos = TodoCommands::open(store.clone());
         todos.boot().unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
-        let ai = ExternalAi::open(store.clone(), todos.clone(), Some(notes.clone()));
+        let ai = ExternalAi::open(store.clone(), Some(notes.clone()));
         Self {
             temp,
             store,
@@ -160,13 +160,29 @@ fn tool(port: u16, token: &str, session: &str, name: &str, args: &str) -> (bool,
     }
 }
 
-fn titles(todos: &TodoCommands) -> Vec<String> {
-    todos
-        .lists()
-        .unwrap()
-        .into_iter()
-        .flat_map(|list| list.items.into_iter().map(|item| item.title))
-        .collect()
+fn note_titles(notes: &NoteCommands) -> Vec<String> {
+    notes.list().into_iter().map(|note| note.title).collect()
+}
+
+fn seed_legacy_todo(todos: &TodoCommands) -> (String, String) {
+    let inbox = todos.ensure_inbox().unwrap();
+    let id = todos
+        .create_item(
+            &inbox,
+            lanwork_core::todos::NewTodo {
+                title: "历史待办".to_owned(),
+                due: lanwork_core::CivilDate::try_from_ymd(2026, 3, 1),
+                remind_at: lanwork_core::todos::ClockTime::try_new(9, 30),
+                recurrence: Some(lanwork_core::todos::Recurrence {
+                    rule: lanwork_core::todos::RecurrenceRule::Daily,
+                    until: lanwork_core::CivilDate::try_from_ymd(2026, 3, 3),
+                    month_day: None,
+                }),
+                source: None,
+            },
+        )
+        .unwrap();
+    (inbox, id)
 }
 
 #[test]
@@ -181,24 +197,24 @@ fn loopback_accepts_a_valid_token_and_refuses_the_rest() {
         port,
         &issued.token,
         &session,
-        "create_todo",
-        r#"{"title":"买菜"}"#,
+        "create_note",
+        r#"{"title":"买菜","body":"西红柿"}"#,
     );
     assert!(!error);
     assert_eq!(created["title"], "买菜");
     assert_eq!(created["revision"], 1);
-    assert_eq!(titles(&harness.todos), ["买菜"]);
+    assert_eq!(note_titles(&harness.notes), ["买菜"]);
 
     let wrong = post(
         port,
         "lw_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         Some(&session),
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_todo","arguments":{"title":"不该写下"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_note","arguments":{"title":"不该写下","body":""}}}"#,
     );
     assert_eq!(status(&wrong), 401);
     assert!(body(&wrong).contains("未授权"));
     assert!(!wrong.contains("0123456789abcdef0123456789abcdef"));
-    assert_eq!(titles(&harness.todos), ["买菜"]);
+    assert_eq!(note_titles(&harness.notes), ["买菜"]);
 
     let naked = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -219,12 +235,12 @@ fn loopback_accepts_a_valid_token_and_refuses_the_rest() {
         port,
         &issued.token,
         Some(&session),
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"create_todo","arguments":{"title":"撤销后"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"create_note","arguments":{"title":"撤销后","body":""}}}"#,
     );
     assert_eq!(status(&revoked), 401);
     assert!(body(&revoked).contains("未授权"));
     assert!(!revoked.contains(&issued.token));
-    assert_eq!(titles(&harness.todos), ["买菜"]);
+    assert_eq!(note_titles(&harness.notes), ["买菜"]);
 
     harness.ai.set_enabled(false).unwrap();
     assert!(harness.ai.port().is_none());
@@ -236,87 +252,119 @@ fn loopback_accepts_a_valid_token_and_refuses_the_rest() {
 }
 
 #[test]
-fn invalid_bearer_does_not_create_and_blank_title_does_not_write() {
+fn tools_list_only_exposes_notes_and_retired_todos_leave_source_bytes_untouched() {
     let harness = Harness::new();
+    let (inbox, todo_id) = seed_legacy_todo(&harness.todos);
+    let todo_path = harness
+        .store
+        .data_dir()
+        .join("todos")
+        .join(format!("{inbox}.json"));
+    let todo_before = std::fs::read(&todo_path).unwrap();
+
     let port = harness.listen();
     let issued = harness.ai.authorize("Cursor").unwrap();
     let session = session_of(port, &issued.token);
-    let (error, message) = tool(
+
+    let list_resp = post(
         port,
         &issued.token,
-        &session,
-        "create_todo",
-        r#"{"title":"   "}"#,
+        Some(&session),
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
     );
-    assert!(error);
-    assert_eq!(message, "标题为空");
-    assert!(titles(&harness.todos).is_empty());
+    assert_eq!(status(&list_resp), 200);
+    let parsed: Value = serde_json::from_str(body(&list_resp)).expect("tools/list 不是 JSON");
+    let mut names: Vec<&str> = parsed["result"]["tools"]
+        .as_array()
+        .expect("tools 不是数组")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("缺少 name"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "create_note",
+            "delete_note",
+            "get_note",
+            "list_notes",
+            "restore_note",
+            "update_note",
+        ]
+    );
 
+    let retired = [
+        ("list_lists", "{}"),
+        ("list_todos", r#"{"includeTrash":true}"#),
+        ("get_todo", &format!(r#"{{"id":"{todo_id}"}}"#)),
+        ("create_todo", r#"{"title":"   "}"#),
+        (
+            "update_todo",
+            &format!(r#"{{"id":"{todo_id}","revision":1,"title":"改写"}}"#),
+        ),
+        (
+            "complete_todo",
+            &format!(r#"{{"id":"{todo_id}","revision":1}}"#),
+        ),
+        (
+            "uncomplete_todo",
+            &format!(r#"{{"id":"{todo_id}","revision":1}}"#),
+        ),
+        (
+            "delete_todo",
+            &format!(r#"{{"id":"{todo_id}","revision":1}}"#),
+        ),
+        (
+            "restore_todo",
+            &format!(r#"{{"id":"{todo_id}","revision":1}}"#),
+        ),
+    ];
+    for (name, args) in retired {
+        // 未授权调用先被既有鉴权拦截。
+        let unauth = post(
+            port,
+            "lw_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some(&session),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+            ),
+        );
+        assert_eq!(status(&unauth), 401, "{name}");
+        assert!(body(&unauth).contains("未授权"), "{name}");
+
+        let (error, message) = tool(port, &issued.token, &session, name, args);
+        assert!(error, "{name} 不应成功");
+        assert_eq!(message, "待办接口已停用", "{name}");
+    }
+
+    let (unknown_err, unknown_msg) = tool(port, &issued.token, &session, "delete_forever", "{}");
+    assert!(unknown_err);
+    assert_eq!(unknown_msg, "不在范围内");
+
+    // 同时确认便签工具正常可用，且历史待办源文件字节完全不变。
     let (error, created) = tool(
         port,
         &issued.token,
         &session,
-        "create_todo",
-        r#"{"title":"第一","due":"2026-03-01","remindAt":"09:30","recurrence":{"rule":"daily","until":"2026-03-03"}}"#,
+        "create_note",
+        r#"{"title":"便签","body":"保留"}"#,
     );
     assert!(!error);
-    let id = created["id"].as_str().unwrap();
-    let revision = created["revision"].as_u64().unwrap();
-    let (error, _) = tool(
+    let note_id = created["id"].as_str().unwrap();
+    let (error, listed) = tool(port, &issued.token, &session, "list_notes", "{}");
+    assert!(!error);
+    assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+    let (error, fetched) = tool(
         port,
         &issued.token,
         &session,
-        "complete_todo",
-        &format!(r#"{{"id":"{id}","revision":{revision}}}"#),
+        "get_note",
+        &format!(r#"{{"id":"{note_id}"}}"#),
     );
     assert!(!error);
-    let items = harness
-        .todos
-        .lists()
-        .unwrap()
-        .into_iter()
-        .flat_map(|list| list.items)
-        .collect::<Vec<_>>();
-    assert_eq!(items.len(), 2, "周期完成应生成下一次");
-    assert!(
-        items
-            .iter()
-            .any(|item| item.completed && item.title == "第一")
-    );
+    assert_eq!(fetched["body"], "保留");
 
-    let live = items.iter().find(|item| item.title == "第一").unwrap();
-    let (error, _) = tool(
-        port,
-        &issued.token,
-        &session,
-        "delete_todo",
-        &format!(r#"{{"id":"{}","revision":{}}}"#, live.id, live.revision),
-    );
-    assert!(!error);
-    let trashed = harness.todos.item(&live.id).unwrap();
-    assert!(trashed.item.in_trash());
-    let (error, message) = tool(
-        port,
-        &issued.token,
-        &session,
-        "delete_todo",
-        &format!(
-            r#"{{"id":"{}","revision":{}}}"#,
-            live.id, trashed.item.revision
-        ),
-    );
-    assert!(error);
-    assert_eq!(message, "待办已经在回收站");
-
-    let bad_time = tool(
-        port,
-        &issued.token,
-        &session,
-        "create_todo",
-        r#"{"title":"提醒","remindAt":"25:00"}"#,
-    );
-    assert!(bad_time.0);
-    assert_eq!(bad_time.1, "提醒时间无效");
+    assert_eq!(std::fs::read(&todo_path).unwrap(), todo_before);
 }
 
 #[test]
@@ -419,8 +467,8 @@ fn export_and_backup_omit_the_token_and_shelf_bytes_stay() {
         port,
         &issued.token,
         &session,
-        "create_todo",
-        r#"{"title":"导出"}"#,
+        "create_note",
+        r#"{"title":"导出","body":"内容"}"#,
     );
     assert!(!error);
     assert_eq!(std::fs::read(&shelf_path).unwrap(), before);

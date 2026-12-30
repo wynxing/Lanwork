@@ -8,7 +8,7 @@ export struct BarRow {
     label-head: string,
     label-match: string,
     label-tail: string,
-    // 类型：应用、待办、便签、收纳、文件、文件夹、浏览器、网页搜索。
+    // 类型：应用、便签、收纳、文件、文件夹、浏览器、网页搜索。
     kind: string,
     // 路径或所属分组。location-always 为真时总是显示，否则选中后才显示。
     location: string,
@@ -17,7 +17,7 @@ export struct BarRow {
     has-icon: bool,
     // 没有图标时是否画类型图形。收纳里的网页引用为假，图标位留空。
     draw-glyph: bool,
-    // 没有壳层图标时画的图形。0 应用，1 待办，2 便签，3 文件，4 文件夹，5 浏览器，6 网页搜索，7 地球。
+    // 没有壳层图标时画的图形。0 应用，2 便签，3 文件，4 文件夹，5 浏览器，6 网页搜索，7 地球。
     glyph: int,
     y: length,
     // 与上一行不在同一组。
@@ -47,7 +47,6 @@ component Glyph inherits Rectangle {
         stroke: glyph == 0 || glyph == 4 || glyph == 6 ? accent : ink;
         stroke-width: 1.5px;
         commands: glyph == 0 ? "M4.5 4.5h6v6h-6z M13.5 4.5h6v6h-6z M4.5 13.5h6v6h-6z M13.5 13.5h6v6h-6z"
-            : glyph == 1 ? "M12 3.5a8.5 8.5 0 1 0 0.01 0z M8 12.3l2.8 2.8 5.4-5.6"
             : glyph == 2 ? "M8 4.5h12v9 M4 8h12v11h-12z M6.5 11.5h7 M6.5 14.5h4.5"
             : glyph == 3 ? "M6 3.5h8l4.5 4.5v12.5h-12.5z M14 3.5v4.5h4.5"
             : glyph == 4 ? "M3.5 6.5v12h17v-10h-9l-2-2z"

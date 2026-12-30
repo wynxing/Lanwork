@@ -1,8 +1,6 @@
 //! 收纳悬浮窗的布局检查。用软件渲染的窗口把 `ShelfFloat` 摆出来，读它导出的各块位置，
-//! 确认「关联待办」标题行、关联列表、条目列表和底部操作行在展开、收起、不同条数下互不重叠。
-//!
-//! 起因：标题行当时没写 `y`，Slint 会把没有 `x`、`y` 的子元素放在父元素正中，
-//! 展开后父元素变高，标题行被推到列表的第一行上。
+//! 确认来源行、条目列表和底部操作行（及错误行）在不同状态下紧挨着、互不重叠、不超出窗口。
+//! 关联待办区已随 #211 退役，来源行下面直接是条目。
 
 use std::rc::Rc;
 
@@ -17,8 +15,7 @@ use lanwork_core::panel::{
 };
 
 use crate::{
-    FloatShell, FloatShellProbe, NoteFloat, ShelfFloat, ShelfLinkRow, ShelfRefRow, ShelvesPageData,
-    StackTab, TodoFloat,
+    FloatShell, FloatShellProbe, NoteFloat, ShelfFloat, ShelfRefRow, ShelvesPageData, StackTab,
 };
 
 struct Headless(Rc<MinimalSoftwareWindow>);
@@ -32,45 +29,34 @@ impl Platform for Headless {
 const WINDOW_HEIGHT: u32 = 360;
 const TITLE_STRIP: f32 = 28.0;
 const SOURCE_ROW: f32 = 20.0;
-const HEAD: f32 = 28.0;
-const ROW: f32 = 30.0;
-const MAX_ROWS: usize = 4;
 
-fn links(count: usize) -> Vec<ShelfLinkRow> {
-    (0..count)
-        .map(|index| ShelfLinkRow {
-            title: format!("待办 {index}").into(),
-            found: true,
-            completed: index % 2 == 0,
-            in_trash: false,
-        })
-        .collect()
-}
-
-fn lay_out(window: &Rc<MinimalSoftwareWindow>, open: bool, count: usize, selected: bool) {
+fn lay_out(window: &Rc<MinimalSoftwareWindow>, count: usize, selected: bool, error: &str) {
     let ui = ShelfFloat::new().expect("window");
     window.set_size(slint::PhysicalSize::new(320, WINDOW_HEIGHT));
     let data = ui.global::<ShelvesPageData>();
-    data.set_links(ModelRc::new(VecModel::from(links(count))));
-    data.set_links_open(open);
-    data.set_refs(ModelRc::new(VecModel::from(vec![ShelfRefRow {
-        name: "你好.txt".into(),
-        icon: slint::Image::default(),
-        has_icon: false,
-        missing: false,
-        web: false,
-        folder: false,
-        note: false,
-        badge: slint::SharedString::default(),
-        selected: false,
-    }])));
-    data.set_selected_ref(if selected { 0 } else { -1 });
+    let refs: Vec<ShelfRefRow> = (0..count)
+        .map(|index| ShelfRefRow {
+            name: format!("你好-{index}.txt").into(),
+            icon: slint::Image::default(),
+            has_icon: false,
+            missing: false,
+            web: false,
+            folder: false,
+            note: false,
+            badge: slint::SharedString::default(),
+            selected: false,
+        })
+        .collect();
+    data.set_refs(ModelRc::new(VecModel::from(refs)));
+    data.set_selected_ref(if selected && count > 0 { 0 } else { -1 });
+    ui.set_error(error.into());
     ui.show().expect("show");
     slint::platform::update_timers_and_animations();
 
-    let label = format!("open={open} links={count} selected={selected}");
-    let (head_y, head_h) = (ui.get_links_head_y(), ui.get_links_head_height());
-    let (body_y, body_h) = (ui.get_links_body_y(), ui.get_links_body_height());
+    let label = format!(
+        "refs={count} selected={selected} error={}",
+        !error.is_empty()
+    );
     let (refs_y, refs_h) = (ui.get_refs_area_y(), ui.get_refs_area_height());
     let action_y = ui.get_action_y();
 
@@ -82,23 +68,12 @@ fn lay_out(window: &Rc<MinimalSoftwareWindow>, open: bool, count: usize, selecte
     assert_eq!(ui.get_source_h(), SOURCE_ROW, "{label}");
     assert!(ui.get_source_open(), "{label}: 展开时显示来源行");
     assert_eq!(
-        head_y,
-        TITLE_STRIP + SOURCE_ROW,
-        "{label}: 「关联待办」紧挨着来源行"
-    );
-    assert_eq!(head_h, HEAD, "{label}");
-    assert_eq!(body_y, head_y + head_h, "{label}: 关联列表紧接在标题行下面");
-    let rows = if open { count.clamp(1, MAX_ROWS) } else { 0 };
-    #[allow(clippy::cast_precision_loss)]
-    let expected_body = rows as f32 * ROW;
-    assert_eq!(body_h, expected_body, "{label}: 关联列表高度");
-    assert_eq!(
         refs_y,
-        body_y + body_h,
-        "{label}: 条目列表紧接在关联列表下面"
+        TITLE_STRIP + SOURCE_ROW,
+        "{label}: 条目列表紧挨着来源行（无关联待办区）"
     );
     assert!(refs_h > 0.0, "{label}: 条目列表还有空间");
-    if selected {
+    if selected && count > 0 {
         assert!(
             refs_y + refs_h <= action_y,
             "{label}: 条目列表不压到底部操作行 ({} > {action_y})",
@@ -114,12 +89,26 @@ fn lay_out(window: &Rc<MinimalSoftwareWindow>, open: bool, count: usize, selecte
 fn the_float_window_blocks_never_overlap() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(Rc::clone(&window))));
-    for open in [false, true] {
-        for count in [0, 1, 2, 4, 5, 9] {
-            for selected in [false, true] {
-                lay_out(&window, open, count, selected);
+    for count in [0, 1, 6] {
+        for selected in [false, true] {
+            for error in ["", "路径不存在"] {
+                lay_out(&window, count, selected, error);
             }
         }
+    }
+    let float_src = include_str!("../ui/shelffloat.slint");
+    for retired in [
+        "links-open",
+        "links-height",
+        "complete-todo",
+        "open-todo",
+        "关联待办",
+        "没有关联待办",
+    ] {
+        assert!(
+            !float_src.contains(retired),
+            "shelffloat.slint 不应再包含已退役的 {retired}"
+        );
     }
 }
 
@@ -317,27 +306,6 @@ impl HandleBox for ShelfFloat {
     }
 }
 
-impl HandleBox for TodoFloat {
-    fn strip_x(&self) -> f32 {
-        self.get_strip_x()
-    }
-    fn strip_y(&self) -> f32 {
-        self.get_strip_y()
-    }
-    fn strip_width(&self) -> f32 {
-        self.get_strip_width()
-    }
-    fn strip_height(&self) -> f32 {
-        self.get_strip_height()
-    }
-    fn grip_width(&self) -> f32 {
-        self.get_grip_width()
-    }
-    fn grip_height(&self) -> f32 {
-        self.get_grip_height()
-    }
-}
-
 #[test]
 fn a_collapsed_float_paints_only_a_short_gray_handle() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -401,18 +369,6 @@ fn a_collapsed_float_paints_only_a_short_gray_handle() {
         "叠页的点仍在大约 40×3 的把手里，实际 {span_x}×{span_y}"
     );
     assert!(bright > 0, "叠页把手上有更亮的点");
-
-    let todo = TodoFloat::new().expect("todo float");
-    todo.set_limit_width(1920.0);
-    todo.set_limit_height(1040.0);
-    todo.set_dock_edge("top".into());
-    todo.show().expect("show");
-    slint::platform::update_timers_and_animations();
-    todo.set_thin(true);
-    todo.set_collapsed(true);
-    todo.set_acrylic(false);
-    slint::platform::update_timers_and_animations();
-    assert_short_gray_handle(&window, &todo, TodoFloat::set_dark, size, "待办悬浮窗");
 }
 
 fn render_pixels(window: &Rc<MinimalSoftwareWindow>, size: (u32, u32)) -> Vec<u16> {
@@ -529,14 +485,9 @@ fn source_line_is_a_single_quiet_row_and_each_page_keeps_its_own() {
     slint::platform::update_timers_and_animations();
     assert_eq!(shelf.get_source().as_str(), "收纳 · 单片机");
     assert_eq!(shelf.get_source_y(), TITLE_STRIP);
-    assert_eq!(shelf.get_links_head_y(), TITLE_STRIP + SOURCE_ROW);
+    assert_eq!(shelf.get_refs_area_y(), TITLE_STRIP + SOURCE_ROW);
 
-    let todo = TodoFloat::new().expect("todo");
-    todo.show().expect("show");
-    slint::platform::update_timers_and_animations();
-    assert_eq!(todo.get_source().as_str(), "待办");
     assert_ne!(note.get_source().as_str(), shelf.get_source().as_str());
-    assert_ne!(shelf.get_source().as_str(), todo.get_source().as_str());
 
     note.set_collapsed(true);
     slint::platform::update_timers_and_animations();
@@ -555,7 +506,6 @@ fn source_line_is_a_single_quiet_row_and_each_page_keeps_its_own() {
     for (name, source) in [
         ("notefloat.slint", include_str!("../ui/notefloat.slint")),
         ("shelffloat.slint", include_str!("../ui/shelffloat.slint")),
-        ("todofloat.slint", include_str!("../ui/todofloat.slint")),
     ] {
         assert!(
             source.contains("chrome := FloatChrome"),
@@ -566,7 +516,6 @@ fn source_line_is_a_single_quiet_row_and_each_page_keeps_its_own() {
     let group = include_str!("float_group.rs");
     assert!(group.contains("note_float::present"));
     assert!(group.contains("shelf_float::present"));
-    assert!(group.contains("todo_float::present"));
     assert!(group.contains("float_shell::present"));
     assert!(
         group.contains("apply_clear_plate"),
@@ -597,7 +546,6 @@ fn both_float_windows_are_always_on_top_and_have_no_pin_button() {
     for (name, source) in [
         ("notefloat.slint", include_str!("../ui/notefloat.slint")),
         ("shelffloat.slint", include_str!("../ui/shelffloat.slint")),
-        ("todofloat.slint", include_str!("../ui/todofloat.slint")),
     ] {
         assert!(
             source.contains("always-on-top: true;"),
@@ -608,27 +556,6 @@ fn both_float_windows_are_always_on_top_and_have_no_pin_button() {
     }
     let widgets = include_str!("../ui/widgets.slint");
     assert!(!widgets.contains("PinBtn"), "共用控件里还有钉住按钮");
-}
-
-#[test]
-fn todo_float_empty_list_sits_under_the_drag_strip() {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    let _ = slint::platform::set_platform(Box::new(Headless(Rc::clone(&window))));
-    window.set_size(slint::PhysicalSize::new(320, WINDOW_HEIGHT));
-    let ui = TodoFloat::new().expect("todo float");
-    ui.set_acrylic(false);
-    ui.show().expect("show");
-    slint::platform::update_timers_and_animations();
-    assert!(ui.get_shows_empty(), "没有行时显示空状态");
-    assert_eq!(ui.get_source(), "待办");
-    assert_eq!(ui.get_source_y(), TITLE_STRIP, "来源行紧挨着拖动条");
-    assert_eq!(ui.get_source_h(), SOURCE_ROW);
-    assert_eq!(
-        ui.get_content_y(),
-        TITLE_STRIP + SOURCE_ROW,
-        "列表从来源行下面开始"
-    );
-    assert_eq!(ui.get_row_h(), 36.0);
 }
 
 fn circle_origin(index: u32) -> u32 {

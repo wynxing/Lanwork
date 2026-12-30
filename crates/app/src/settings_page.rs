@@ -1,6 +1,6 @@
 //! 面板的设置页。左边五个分类，右边是当前分类。
 //! 常规：开机启动、热角、搜索条热键、主题、网页搜索引擎。
-//! 待办：安静时段、「稍后」天数。数据：当前数据目录、更换并迁移、立即备份、导出和导入。
+//! 通知：安静时段。数据：当前数据目录、更换并迁移、立即备份、导出和导入。
 //! 其他：关于与更新、外部 AI、隐藏的应用。
 //!
 //! 决定在 `lanwork_core::panel` 和 `lanwork_core::shell`：先写 `config.json`，成功后才写注册表、
@@ -16,21 +16,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lanwork_core::apps::{RefreshReport, format_refresh_feedback};
-use lanwork_core::backup::{self, BackupCommands, MigrateError, overview_text};
+use lanwork_core::backup::{
+    self, BackupCommands, LegacySafeImportConfirmation, LegacySafeImportOutcome, MigrateError,
+};
 use lanwork_core::config::{
-    CLOCK_FORMAT_ERROR, ConfigCommands, QuietHours, SNOOZE_DAYS_ERROR, default_quiet_hours,
-    parse_clock,
+    CLOCK_FORMAT_ERROR, ConfigCommands, QuietHours, default_quiet_hours, parse_clock,
 };
 use lanwork_core::dispatch::Dispatch;
 use lanwork_core::external_ai::ExternalAi;
 use lanwork_core::panel::{
-    change_hot_corner, change_launch_at_startup, change_quiet_hours, change_snooze_days,
-    change_theme, change_web_search_engine, hot_corner_at, hot_corner_titles, parse_snooze_days,
+    SafeImportConfirmOutcome, SafeImportError, SafeImportState, change_hot_corner,
+    change_launch_at_startup, change_quiet_hours, change_theme, change_web_search_engine,
+    hot_corner_at, hot_corner_titles, rollback_display_path, sanitize_post_import_error,
     settings_rows, startup_error_text, theme_at, theme_titles, web_engine_at, web_engine_titles,
 };
 use lanwork_core::shell::{EndReason, HotkeyRecording, HotkeyRole, Recorded};
 use lanwork_core::storage::{ENV_DATA_DIR, Store};
-use lanwork_core::todos::{DEFAULT_DEFER_DAYS, MAX_DEFER_DAYS, MIN_DEFER_DAYS};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::keycap;
@@ -54,8 +55,10 @@ pub(crate) struct SettingsServices {
 }
 
 mod catalog;
+mod legacy;
 pub(crate) struct SettingsPage {
     editor: catalog::Editor,
+    legacy: RefCell<lanwork_core::panel::LegacyTodoState>,
     commands: ConfigCommands,
     hotkeys: HotkeyControl,
     store: Store,
@@ -67,11 +70,8 @@ pub(crate) struct SettingsPage {
     field_reset: Cell<i32>,
     /// 迁移、备份、导出或导入在后台线程里跑。完成之前对应按钮不可再点。
     busy: Cell<bool>,
-    /// 已经校验过、还等用户确认的导入包或备份包。
-    pending_import: RefCell<Option<PathBuf>>,
-    import_overview: RefCell<String>,
-    /// 工具名称和权限句子。`bool` 为真是名称。
-    import_lines: RefCell<Vec<(String, bool)>>,
+    /// 绑定只读预览的受保护导入/恢复状态机。
+    safe_import: RefCell<SafeImportState>,
     /// 与界面上的备份行同一顺序，供「恢复」按序号打开。
     backup_paths: RefCell<Vec<PathBuf>>,
     /// 恢复或迁移前关掉的工具窗口。导入成功后不重开；迁移后从新目录重开。
@@ -95,6 +95,8 @@ enum Hold {
     Export,
     Read,
     Import,
+    LegacyExport,
+    LegacyExtract,
 }
 
 impl SettingsPage {
@@ -124,9 +126,6 @@ impl SettingsPage {
         });
         data.on_commit_quiet_end(|text| {
             with_settings(move |page, ui| page.commit_quiet_end(ui, &text));
-        });
-        data.on_commit_snooze(|text| {
-            with_settings(move |page, ui| page.commit_snooze(ui, &text));
         });
         data.on_choose_section(|index| {
             with_settings(move |page, ui| page.choose_section(ui, index));
@@ -164,8 +163,10 @@ impl SettingsPage {
             apps,
         } = services;
         catalog::wire(ui);
+        legacy::wire(ui);
         let page = Self {
             editor: catalog::Editor::default(),
+            legacy: RefCell::new(lanwork_core::panel::LegacyTodoState::default()),
             commands: config,
             hotkeys,
             store,
@@ -175,12 +176,10 @@ impl SettingsPage {
             hidden_keys: RefCell::new(Vec::new()),
             field_reset: Cell::new(0),
             busy: Cell::new(false),
-            pending_import: RefCell::new(None),
-            import_overview: RefCell::new(String::new()),
-            import_lines: RefCell::new(Vec::new()),
+            safe_import: RefCell::new(SafeImportState::default()),
             backup_paths: RefCell::new(Vec::new()),
             held_windows: RefCell::new(Vec::new()),
-            external: external.clone(),
+            external,
             external_name: RefCell::new(String::new()),
             shown_token: RefCell::new(None),
             external_name_reset: Cell::new(0),
@@ -202,9 +201,11 @@ impl SettingsPage {
     pub(crate) fn entered(&mut self, ui: &Panel) {
         self.cancel_recording(ui);
         self.push(ui);
-        if ui.global::<SettingsPageData>().get_section() == 4
-            && ui.global::<SettingsPageData>().get_editor() == 0
-        {
+        let section = ui.global::<SettingsPageData>().get_section();
+        if section == 2 {
+            self.request_legacy_inspect(ui);
+        }
+        if section == 4 && ui.global::<SettingsPageData>().get_editor() == 0 {
             self.list_programs(ui);
         }
         self.start_session_refresh();
@@ -235,17 +236,11 @@ impl SettingsPage {
         self.recording.hotkey_error()
     }
 
-    /// 处理模式「稍后」的天数。读内存里的 `processSnoozeDays`，与设置页「稍后」写入的是同一字段。
-    /// 文件没写这个字段时是 3。超出 1 至 30 时也用 3。
-    pub(crate) fn process_snooze_days(&self) -> u32 {
-        let days = self.commands.current().process_snooze_days;
-        if (MIN_DEFER_DAYS..=MAX_DEFER_DAYS).contains(&days) {
-            days
-        } else {
-            DEFAULT_DEFER_DAYS
-        }
+    /// 兼容旧版待办定位请求，打开可导出记录的数据页。
+    pub(crate) fn open_history(&mut self, ui: &Panel) {
+        ui.global::<SettingsPageData>().set_section(2);
+        self.choose_section(ui, 2);
     }
-
     /// 「录入中」状态的唯一出口，见 [`HotkeyRecording::end`]。没在录入时什么也不做。
     ///
     /// 先让平台线程把卸掉的热键按配置注册回去（逐条，一条失败不影响其余），再保存录到的组合。
@@ -269,6 +264,7 @@ impl SettingsPage {
     }
 
     fn push(&self, ui: &Panel) {
+        ui.set_hotkey_error(self.hotkey_error().unwrap_or_default().into());
         let rows = settings_rows(&self.commands.current());
         let data = ui.global::<SettingsPageData>();
         data.set_launch_at_startup(rows.launch_at_startup);
@@ -280,7 +276,6 @@ impl SettingsPage {
         data.set_quiet_on(rows.quiet_on);
         data.set_quiet_start(rows.quiet_start.into());
         data.set_quiet_end(rows.quiet_end.into());
-        data.set_snooze_days(rows.snooze_days.into());
         data.set_data_dir(self.store.data_dir().display().to_string().into());
         data.set_import_recovered(crate::host::import_was_recovered());
         if !self.busy.get() {
@@ -544,6 +539,8 @@ impl SettingsPage {
                 self.store
                     .log_info(&format!("数据目录已切换：{}", dir.display()));
                 ui.set_error(self.hotkey_error().unwrap_or_default().into());
+                self.safe_import.borrow_mut().invalidate();
+                self.invalidate_legacy_state(ui);
             }
             Err(err) => {
                 let message = err.to_string();
@@ -562,21 +559,41 @@ impl SettingsPage {
         data.set_backup_enabled(true);
         data.set_export_action("导出".into());
         data.set_export_enabled(true);
-        let confirming = self.pending_import.borrow().is_some();
-        data.set_import_confirming(confirming);
-        data.set_import_overview(self.import_overview.borrow().as_str().into());
-        let lines: Vec<ImportLine> = self
-            .import_lines
-            .borrow()
+        let import_view = self.safe_import.borrow().view();
+        data.set_import_confirming(import_view.confirming);
+        data.set_import_overview(import_view.overview.into());
+        data.set_import_status(import_view.status.into());
+        let result_lines: Vec<ImportLine> = import_view
+            .result_lines
             .iter()
-            .map(|(text, heading)| ImportLine {
-                text: text.as_str().into(),
-                heading: *heading,
+            .map(|line| ImportLine {
+                text: line.text.as_str().into(),
+                heading: line.heading,
+                warning: line.warning,
+            })
+            .collect();
+        data.set_import_result_lines(ModelRc::new(VecModel::from(result_lines)));
+        data.set_import_result_error(import_view.result_error);
+        let lines: Vec<ImportLine> = import_view
+            .lines
+            .iter()
+            .map(|line| ImportLine {
+                text: line.text.as_str().into(),
+                heading: line.heading,
+                warning: line.warning,
             })
             .collect();
         data.set_import_lines(ModelRc::new(VecModel::from(lines)));
-        data.set_import_action(if confirming { "确认导入" } else { "导入" }.into());
+        data.set_import_action(
+            if import_view.confirming {
+                "确认导入"
+            } else {
+                "导入"
+            }
+            .into(),
+        );
         data.set_import_enabled(true);
+        self.push_legacy(ui);
     }
 
     fn hold(&self, ui: &Panel, kind: Hold) {
@@ -586,12 +603,23 @@ impl SettingsPage {
         data.set_backup_enabled(false);
         data.set_export_enabled(false);
         data.set_import_enabled(false);
+        data.set_legacy_export_enabled(false);
+        data.set_legacy_zip_enabled(false);
         match kind {
             Hold::Migrate(text) => data.set_data_dir_action(text.into()),
             Hold::Backup => data.set_backup_action("正在备份".into()),
             Hold::Export => data.set_export_action("正在导出".into()),
             Hold::Read => data.set_import_action("正在读取".into()),
-            Hold::Import => data.set_import_action("正在导入".into()),
+            Hold::Import => {
+                data.set_import_action("正在导入".into());
+                data.set_import_status("".into());
+                data.set_import_result_lines(ModelRc::new(
+                    VecModel::from(Vec::<ImportLine>::new()),
+                ));
+                data.set_import_result_error(false);
+            }
+            Hold::LegacyExport => data.set_legacy_export_action("正在导出".into()),
+            Hold::LegacyExtract => data.set_legacy_zip_action("正在提取".into()),
         }
     }
 
@@ -686,7 +714,7 @@ impl SettingsPage {
     }
 
     fn import_clicked(&mut self, ui: &Panel) {
-        if self.busy.get() {
+        if self.busy.get() || self.safe_import.borrow().is_confirming() {
             return;
         }
         self.cancel_recording(ui);
@@ -702,55 +730,73 @@ impl SettingsPage {
     }
 
     fn begin_inspect(&mut self, ui: &Panel, path: PathBuf) {
+        let seq = self.safe_import.borrow_mut().begin_prepare();
+        let expected_dir = self.store.data_dir();
         self.hold(ui, Hold::Read);
         let store = self.store.clone();
+        let dir_for_err = expected_dir.clone();
+        let path_for_cb = path.clone();
         let spawned = std::thread::Builder::new()
             .name("lanwork-import".to_owned())
             .spawn(move || {
-                let result = BackupCommands::open(store).inspect(&path).map(|preview| {
-                    let lines: Vec<(String, bool)> = preview
-                        .tools
-                        .iter()
-                        .flat_map(|tool| tool.confirmation_lines())
-                        .map(|line| (line.text, line.heading))
-                        .collect();
-                    (overview_text(&preview.overview), lines)
-                });
-                let result = result.map_err(|err| err.to_string());
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_settings(move |page, ui| page.finish_inspect(ui, path, result));
-                });
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    BackupCommands::open(store.clone())
+                        .prepare_import_preserving_legacy_todos(&path)
+                        .map_err(|err| SafeImportError::from_backup_error(&err, &dir_for_err))
+                }))
+                .unwrap_or_else(|_| Err(SafeImportError::internal("预览导入包时发生异常", "异常")));
+                if slint::invoke_from_event_loop(move || {
+                    with_settings(move |page, ui| {
+                        page.finish_inspect(ui, seq, expected_dir, path_for_cb, result);
+                    });
+                })
+                .is_err()
+                {
+                    store.log_warn("设置页：导入预览结果未交回界面");
+                }
             });
         if spawned.is_err() {
             self.busy.set(false);
-            self.finish(ui, Err("不能开始导入".to_owned()));
+            self.safe_import
+                .borrow_mut()
+                .fail_prepare_spawn(seq, "不能开始读取导入包，请重试");
+            self.store.log_warn("设置页：预览导入未启动");
+            ui.set_error(self.hotkey_error().unwrap_or_default().into());
+            self.push(ui);
         }
     }
 
     fn finish_inspect(
         &mut self,
         ui: &Panel,
+        seq: u64,
+        expected_dir: PathBuf,
         path: PathBuf,
-        result: Result<(String, Vec<(String, bool)>), String>,
+        result: Result<LegacySafeImportConfirmation, SafeImportError>,
     ) {
         self.busy.set(false);
-        match result {
-            Ok((overview, lines)) => {
-                *self.pending_import.borrow_mut() = Some(path);
-                *self.import_overview.borrow_mut() = overview;
-                *self.import_lines.borrow_mut() = lines;
-                ui.set_error(self.hotkey_error().unwrap_or_default().into());
-                self.push(ui);
+        let category = result.as_ref().err().map(|err| err.category);
+        let current_dir = self.store.data_dir();
+        if self.safe_import.borrow_mut().finish_prepare(
+            seq,
+            expected_dir,
+            &current_dir,
+            path,
+            result,
+        ) {
+            if let Some(category) = category {
+                self.store
+                    .log_warn(&format!("设置页：导入预览失败（{category}）"));
             }
-            Err(message) => {
-                self.clear_import();
-                self.finish(ui, Err(message));
-            }
+            ui.set_error(self.hotkey_error().unwrap_or_default().into());
+            self.push(ui);
+        } else {
+            self.arm_idle(ui);
         }
     }
 
     fn restore_backup(&mut self, ui: &Panel, index: i32) {
-        if self.busy.get() || self.pending_import.borrow().is_some() {
+        if self.busy.get() || self.safe_import.borrow().is_confirming() {
             return;
         }
         let Ok(index) = usize::try_from(index) else {
@@ -763,17 +809,13 @@ impl SettingsPage {
         self.begin_inspect(ui, path);
     }
 
-    fn clear_import(&self) {
-        self.pending_import.borrow_mut().take();
-        self.import_overview.borrow_mut().clear();
-        self.import_lines.borrow_mut().clear();
-    }
-
     fn confirm_import(&mut self, ui: &Panel) {
         if self.busy.get() {
             return;
         }
-        let Some(path) = self.pending_import.borrow().clone() else {
+        let Some((seq, path, expected_dir, confirmation)) =
+            self.safe_import.borrow_mut().begin_confirm()
+        else {
             self.push(ui);
             return;
         };
@@ -783,63 +825,158 @@ impl SettingsPage {
         let store = self.store.clone();
         let apps = self.apps.clone();
         let now = crate::host::unix_now_ms();
+        let dir_for_err = expected_dir.clone();
         let spawned = std::thread::Builder::new()
             .name("lanwork-import".to_owned())
             .spawn(move || {
-                let outcome = BackupCommands::open(store).import(&path, now);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    BackupCommands::open(store.clone())
+                        .confirm_import_preserving_legacy_todos(&path, &confirmation, now)
+                        .map_err(|err| SafeImportError::from_backup_error(&err, &dir_for_err))
+                }))
+                .unwrap_or_else(|_| Err(SafeImportError::internal("执行导入时发生异常", "异常")));
                 let catalog_error = if outcome.is_ok() {
-                    apps.as_ref()
-                        .and_then(|apps| apps.reload_user_catalog().err())
+                    apps.as_ref().and_then(|apps| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            apps.reload_user_catalog()
+                        }))
+                        .unwrap_or_else(|_| Err("重载自定义应用时发生异常".to_owned()))
+                        .err()
+                    })
                 } else {
                     None
                 };
-                let result = outcome.map(|_| ()).map_err(|err| err.to_string());
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_settings(move |page, ui| page.finish_import(ui, result, catalog_error));
-                });
+                if slint::invoke_from_event_loop(move || {
+                    with_settings(move |page, ui| {
+                        page.finish_import(ui, seq, expected_dir, outcome, catalog_error);
+                    });
+                })
+                .is_err()
+                {
+                    store.log_warn("设置页：导入结果未交回界面");
+                }
             });
         if spawned.is_err() {
             self.busy.set(false);
             self.settle_import_windows(false);
-            self.finish(ui, Err("不能开始导入".to_owned()));
+            self.safe_import
+                .borrow_mut()
+                .fail_confirm_spawn(seq, "不能开始导入，可重试或取消");
+            self.store.log_warn("设置页：导入线程未启动");
+            ui.set_error(self.hotkey_error().unwrap_or_default().into());
+            self.push(ui);
         }
     }
 
     fn finish_import(
         &mut self,
         ui: &Panel,
-        result: Result<(), String>,
+        seq: u64,
+        expected_dir: PathBuf,
+        result: Result<LegacySafeImportOutcome, SafeImportError>,
         catalog_error: Option<String>,
     ) {
         self.busy.set(false);
-        if let Err(message) = result {
-            self.settle_import_windows(false);
-            self.finish(ui, Err(message));
-            return;
+        let current_dir = self.store.data_dir();
+        let reload_failed = result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.applied_after_write.is_some());
+        let mut post_errors = Vec::new();
+        if let Ok(outcome) = &result {
+            let valid = self.safe_import.borrow().outcome_is_valid_for(
+                seq,
+                &expected_dir,
+                &current_dir,
+                outcome,
+            );
+            if valid {
+                if let Err(message) = self.apply_imported_runtime() {
+                    self.store.log_warn("设置页：导入后应用运行时配置失败");
+                    post_errors.push(sanitize_post_import_error(&message, &current_dir));
+                }
+                if let Some(catalog) = catalog_error {
+                    self.store.log_warn("设置页：导入后重载自定义应用失败");
+                    post_errors.push(sanitize_post_import_error(&catalog, &current_dir));
+                }
+            }
         }
-        self.settle_import_windows(true);
-        self.clear_import();
-        self.store.log_info("设置页：导入完成");
-        let applied = self.apply_imported_runtime();
-        let result = match (applied, catalog_error) {
-            (Ok(()), Some(message)) => {
-                self.store.log_warn(&format!("设置页：{message}"));
-                Err(message)
-            }
-            (Err(message), Some(catalog)) => {
-                self.store.log_warn(&format!("设置页：{catalog}"));
-                Err(message)
-            }
-            (result, None) => result,
+        let post_error = if post_errors.is_empty() {
+            None
+        } else {
+            Some(post_errors.join("\n"))
         };
-        self.finish(ui, result);
+        let category = result.as_ref().err().map(|err| err.category);
+        let rollback_label = match &result {
+            Ok(outcome) => Some(&outcome.rollback_backup),
+            Err(err) => err
+                .applied_after_write
+                .as_deref()
+                .map(|outcome| &outcome.rollback_backup),
+        }
+        .and_then(|path| rollback_display_path(path, &current_dir));
+        let outcome = self.safe_import.borrow_mut().finish_confirm(
+            seq,
+            expected_dir,
+            &current_dir,
+            result,
+            post_error.as_deref(),
+        );
+        match outcome {
+            SafeImportConfirmOutcome::Ignored => {
+                self.settle_import_windows(false);
+                self.arm_idle(ui);
+            }
+            SafeImportConfirmOutcome::Rejected {
+                stale_preview: _,
+                local_changed,
+            } => {
+                self.settle_import_windows(false);
+                if let Some(category) = category {
+                    self.store
+                        .log_warn(&format!("设置页：受保护导入失败（{category}）"));
+                }
+                if local_changed {
+                    self.invalidate_legacy_state(ui);
+                }
+                ui.set_error(self.hotkey_error().unwrap_or_default().into());
+                self.push(ui);
+            }
+            SafeImportConfirmOutcome::Applied { invalid } => {
+                self.settle_import_windows(true);
+                if invalid {
+                    self.store.log_warn("设置页：受保护导入结果异常");
+                } else if reload_failed {
+                    if let Some(rel) = rollback_label {
+                        self.store.log_warn(&format!(
+                            "设置页：受保护导入已写入但内存重载失败（回滚包：{rel}）"
+                        ));
+                    } else {
+                        self.store
+                            .log_warn("设置页：受保护导入已写入但内存重载失败");
+                    }
+                } else if post_error.is_some() {
+                    self.store.log_warn("设置页：受保护导入完成但部分未生效");
+                } else if let Some(rel) = rollback_label {
+                    self.store
+                        .log_info(&format!("设置页：受保护导入完成（回滚包：{rel}）"));
+                } else {
+                    self.store.log_info("设置页：受保护导入完成");
+                }
+                if !invalid || reload_failed {
+                    self.invalidate_legacy_state(ui);
+                }
+                ui.set_error(self.hotkey_error().unwrap_or_default().into());
+                self.push(ui);
+            }
+        }
     }
 
     fn cancel_import(&mut self, ui: &Panel) {
         if self.busy.get() {
             return;
         }
-        self.clear_import();
+        self.safe_import.borrow_mut().cancel();
         ui.set_error(self.hotkey_error().unwrap_or_default().into());
         self.push(ui);
     }
@@ -1054,20 +1191,11 @@ impl SettingsPage {
             .map_err(|err| err.to_string())
     }
 
-    fn commit_snooze(&mut self, ui: &Panel, text: &str) {
-        self.cancel_recording(ui);
-        let Some(days) = parse_snooze_days(text) else {
-            self.finish(ui, Err(SNOOZE_DAYS_ERROR.to_owned()));
-            return;
-        };
-        let result = change_snooze_days(&self.commands, days)
-            .map(|_| ())
-            .map_err(|err| err.to_string());
-        self.finish(ui, result);
-    }
-
     /// 离开「常规」时放弃正在录入的热键。分类本身不写入配置。
     fn choose_section(&mut self, ui: &Panel, index: i32) {
+        if index == 2 {
+            self.request_legacy_inspect(ui);
+        }
         if index == 4 {
             self.list_programs(ui);
         }

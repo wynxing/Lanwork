@@ -15,19 +15,21 @@ mod apps_layout_tests;
 #[cfg(test)]
 mod float_layout_tests;
 #[cfg(test)]
+mod legacy_todo_layout_tests;
+#[cfg(test)]
 mod menu_layout_tests;
 #[cfg(test)]
 mod notes_layout_tests;
 #[cfg(test)]
 mod quick_note_layout_tests;
 #[cfg(test)]
+mod safe_restore_layout_tests;
+#[cfg(test)]
 mod settings_layout_tests;
 #[cfg(test)]
 mod shelves_layout_tests;
 #[cfg(test)]
 mod tab_rail_tests;
-#[cfg(test)]
-mod triage_layout_tests;
 #[cfg(test)]
 mod wall_entry_tests;
 
@@ -81,8 +83,6 @@ mod platform;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
-mod remind;
-#[cfg(windows)]
 mod removal;
 #[cfg(windows)]
 mod searchbar;
@@ -100,8 +100,6 @@ mod shelf_refs;
 mod shelves_page;
 #[cfg(windows)]
 mod toast;
-#[cfg(windows)]
-mod todo_float;
 #[cfg(windows)]
 mod tool_pick;
 #[cfg(windows)]
@@ -137,7 +135,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn due_notifications_keep_the_installed_activator_and_skip_portable_click() {
+    fn notifications_keep_the_installed_activator_and_skip_portable_click() {
         let toast = include_str!("toast.rs");
         let shortcut = include_str!("../../../tools/shortcut/src/lib.rs");
         assert!(shortcut.contains("0xE8E9_EF84_55BA_4A0C_B4DC_9F9F_4A28_068D"));
@@ -152,9 +150,8 @@ mod tests {
         assert!(!registry.contains("CustomActivator"));
         assert!(!registry.contains("LocalServer32"));
         let platform = include_str!("platform.rs");
-        assert!(platform.contains("WM_POWERBROADCAST"));
-        assert!(platform.contains("WM_TIMECHANGE"));
-        assert!(platform.contains("PBT_APMRESUMEAUTOMATIC"));
+        assert!(!platform.contains("remind::"));
+        assert!(!toast.contains("open_from_notification"));
         let iss = include_str!("../../../packaging/lanwork.iss");
         assert!(iss.contains("CustomActivator"));
         assert!(iss.contains("{E8E9EF84-55BA-4A0C-B4DC-9F9F4A28068D}"));
@@ -191,7 +188,6 @@ mod tests {
             ("notefloat.slint", include_str!("../ui/notefloat.slint")),
             ("shelvespage.slint", include_str!("../ui/shelvespage.slint")),
             ("shelffloat.slint", include_str!("../ui/shelffloat.slint")),
-            ("todofloat.slint", include_str!("../ui/todofloat.slint")),
         ];
         for (name, source) in sources {
             for forbidden in ["今日", "focus-page", "FocusPage"] {
@@ -209,7 +205,6 @@ mod tests {
             ("panel.slint", include_str!("../ui/panel.slint")),
             ("notefloat.slint", include_str!("../ui/notefloat.slint")),
             ("shelffloat.slint", include_str!("../ui/shelffloat.slint")),
-            ("todofloat.slint", include_str!("../ui/todofloat.slint")),
             ("float_shell.slint", include_str!("../ui/float_shell.slint")),
         ] {
             assert!(source.contains(icon), "{name} 没有窗口图标");
@@ -264,29 +259,21 @@ mod tests {
     }
 
     #[test]
-    fn todo_float_can_check_rows_and_cannot_edit_them() {
-        let source = include_str!("../ui/todofloat.slint");
-        assert!(source.contains("没有待办"));
-        assert!(source.contains("toggle-row"));
-        assert!(source.contains("row.overdue ? root.c.critical"));
-        assert!(!source.contains("TextInput"), "待办悬浮窗不能改标题");
-        assert!(!source.contains("add-item"), "待办悬浮窗不能新建");
-        assert!(!source.contains("name: \"新建"));
-        assert!(
-            source.contains("chrome := FloatChrome"),
-            "待办悬浮窗用共用外壳"
-        );
-        assert!(source.contains("min(200px, limit-width)"));
+    fn only_surviving_floats_are_wired_to_the_panel_and_stack() {
+        let group = include_str!("float_group.rs");
+        for obsolete in [
+            "StackPage::Todo",
+            "todo_float",
+            "TodoCommands",
+            "read_float_window",
+        ] {
+            assert!(!group.contains(obsolete));
+        }
+        assert!(!include_str!("../ui/panel.slint").contains("float-todos"));
+        assert!(!include_str!("../ui/shell.slint").contains("TodoFloat"));
         let shell = include_str!("../ui/float_shell.slint");
         assert!(shell.contains("limit-width"));
         assert!(shell.contains("min(200px, limit-width)"));
-        let panel = include_str!("../ui/panel.slint");
-        assert!(panel.contains("callback float-todos();"));
-        assert!(panel.contains("text: \"悬浮\";"));
-        assert!(
-            panel.contains("root.float-todos();"),
-            "待办页的悬浮按钮要打开窗口"
-        );
     }
 
     #[test]
@@ -389,14 +376,11 @@ mod tests {
         assert!(!page.contains("扩展"));
         let notes = include_str!("note_float.rs");
         let shelves = include_str!("shelf_float.rs");
-        let todos = include_str!("todo_float.rs");
         assert!(!notes.contains("FloatShell"));
         assert!(!shelves.contains("FloatShell"));
-        assert!(!todos.contains("FloatShell"));
         assert!(!notes.contains("request_quit"));
         assert!(!shelves.contains("request_quit"));
-        assert!(!todos.contains("request_quit"));
-        for (name, source) in [("便签", notes), ("收纳", shelves), ("待办", todos)] {
+        for (name, source) in [("便签", notes), ("收纳", shelves)] {
             let close = source
                 .split("on_close_requested")
                 .nth(1)

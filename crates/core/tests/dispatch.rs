@@ -151,11 +151,9 @@ fn open_store() -> (TempDir, Store) {
 }
 
 fn booted(store: &Store) -> Services {
-    let todos = TodoCommands::open(store.clone());
-    todos.boot().unwrap();
+    store.boot(lanwork_core::storage::BootHooks::new()).unwrap();
     let notes = NoteCommands::open(store.clone()).unwrap();
     Services {
-        todos,
         notes,
         shelves: None,
     }
@@ -195,7 +193,6 @@ where
     let services = booted(&store);
     // 夹具继续写的是调度器里的那一份内存。再 `open` 会得到另一份未加载的服务。
     let kept = Services {
-        todos: services.todos.clone(),
         notes: services.notes.clone(),
         shelves: None,
     };
@@ -254,6 +251,15 @@ fn file_hit(name: &str, kind: FileKind) -> FileHit {
     }
 }
 
+fn note_input(title: &str) -> NoteInput {
+    NoteInput {
+        title: title.into(),
+        body: String::new(),
+        tags: vec![],
+        pinned: false,
+    }
+}
+
 fn new_todo(title: &str) -> NewTodo {
     NewTodo {
         title: title.to_owned(),
@@ -295,12 +301,10 @@ fn script(result: FileQueryResult) -> (ScriptFiles, FileCalls) {
 #[test]
 fn index_is_refused_before_boot() {
     let (_temp, store) = open_store();
-    let todos = TodoCommands::open(store.clone());
     let notes = NoteCommands::open(store.clone()).unwrap();
     let (dispatch, _) = dispatch(
         store,
         Services {
-            todos,
             notes,
             shelves: None,
         },
@@ -730,25 +734,32 @@ fn file_failure_keeps_local_rows() {
 }
 
 #[test]
-fn completed_and_trashed_items_stay_out_of_the_index() {
+fn all_todos_and_trashed_notes_stay_out_of_the_index() {
     let (_temp, store) = open_store();
     let (files, _) = script(file_result(FileSource::Everything, Vec::new()));
-    let (dispatch, _, services) = ready(store.clone(), NoApps, files);
-    let list_id = services.todos.create_list("工作").unwrap();
-    let open = services
-        .todos
-        .create_item(&list_id, new_todo("未完成"))
-        .unwrap();
-    let done = services
-        .todos
-        .create_item(&list_id, new_todo("已完成"))
-        .unwrap();
-    let trashed = services
-        .todos
-        .create_item(&list_id, new_todo("回收待办"))
-        .unwrap();
-    services.todos.complete_item(&done).unwrap();
-    services.todos.soft_delete(&trashed).unwrap();
+    let todos = TodoCommands::open(store.clone());
+    todos.boot().unwrap();
+    let services = Services {
+        notes: NoteCommands::open(store.clone()).unwrap(),
+        shelves: None,
+    };
+    let (dispatch, _) = dispatch(
+        store,
+        Services {
+            notes: services.notes.clone(),
+            shelves: None,
+        },
+        NoApps,
+        files,
+        MissingIcons,
+    );
+    dispatch.build().unwrap();
+    let list_id = todos.create_list("工作").unwrap();
+    let open = todos.create_item(&list_id, new_todo("未完成")).unwrap();
+    let done = todos.create_item(&list_id, new_todo("已完成")).unwrap();
+    let trashed = todos.create_item(&list_id, new_todo("回收待办")).unwrap();
+    todos.complete_item(&done).unwrap();
+    todos.soft_delete(&trashed).unwrap();
     let note = services
         .notes
         .create(&NoteInput {
@@ -772,9 +783,12 @@ fn completed_and_trashed_items_stay_out_of_the_index() {
         .soft_delete(&deleted.id, deleted.revision)
         .unwrap();
 
+    for text in ["未完成", "已完成", "回收待办", "wwc", "weiwancheng"] {
+        let view = dispatch.submit(Surface::SearchBar, text).unwrap();
+        assert!(labels(&view).is_empty(), "{text}");
+    }
     let view = dispatch.submit(Surface::Panel, "未完成").unwrap();
-    assert_eq!(labels(&view), vec!["未完成"]);
-    assert_eq!(view.rows[0].location, "工作");
+    assert!(labels(&view).is_empty());
     assert!(
         dispatch
             .submit(Surface::Panel, "已完成")
@@ -804,7 +818,7 @@ fn completed_and_trashed_items_stay_out_of_the_index() {
         vec!["还在"]
     );
 
-    services.todos.complete_item(&open).unwrap();
+    todos.complete_item(&open).unwrap();
     assert!(
         dispatch
             .submit(Surface::Panel, "未完成")
@@ -878,37 +892,33 @@ fn same_kind_orders_by_use_count_and_exact_stays_first() {
     let (_temp, store) = open_store();
     let (files, _) = script(file_result(FileSource::Everything, Vec::new()));
     let (dispatch, _, services) = ready(store, NoApps, files);
-    let list_id = services.todos.create_list("清单").unwrap();
-    let wx = services
-        .todos
-        .create_item(&list_id, new_todo("wx"))
-        .unwrap();
-    let word = services
-        .todos
-        .create_item(&list_id, new_todo("word"))
-        .unwrap();
-    let wxed = services
-        .todos
-        .create_item(&list_id, new_todo("wxed"))
-        .unwrap();
+    services.notes.create(&note_input("wx")).unwrap();
+    services.notes.create(&note_input("word")).unwrap();
+    let wxed = services.notes.create(&note_input("wxed")).unwrap().id;
 
     let prefix = dispatch.submit(Surface::Panel, "w").unwrap();
-    assert_eq!(labels(&prefix), vec!["wx", "word", "wxed"]);
-    dispatch.record_open(&UsageKey::Todo(word.clone()));
-    assert_eq!(dispatch.usage_count(&UsageKey::Todo(word.clone())), 1);
+    let initial = labels(&prefix);
+    let mut expected = initial.clone();
+    expected.sort();
+    assert_eq!(expected, vec!["word", "wx", "wxed"]);
+    let mut ranked = initial.clone();
+    let last = ranked.pop().unwrap();
+    ranked.insert(0, last);
+    let word = results(&prefix).last().unwrap().usage.clone();
+    dispatch.record_open(&word);
+    assert_eq!(dispatch.usage_count(&word), 1);
     let resorted = dispatch.submit(Surface::Panel, "w").unwrap();
-    assert_eq!(labels(&resorted), vec!["word", "wx", "wxed"]);
+    assert_eq!(labels(&resorted), ranked);
 
     let exact = dispatch.submit(Surface::Panel, "wx").unwrap();
     assert_eq!(labels(&exact), vec!["wx", "wxed"]);
     assert_eq!(exact.rows[0].kind, Some(HitKind::Exact));
     for _ in 0..4 {
-        dispatch.record_open(&UsageKey::Todo(wxed.clone()));
+        dispatch.record_open(&UsageKey::Note(wxed.clone()));
     }
     let still = dispatch.submit(Surface::Panel, "wx").unwrap();
     assert_eq!(labels(&still), vec!["wx", "wxed"]);
     assert_eq!(still.rows[0].kind, Some(HitKind::Exact));
-    let _ = wx;
 }
 
 #[test]
@@ -916,28 +926,21 @@ fn per_query_count_beats_plain_count_within_the_same_match_kind() {
     let (_temp, store) = open_store();
     let (files, _) = script(file_result(FileSource::Everything, Vec::new()));
     let (search, _, services) = ready(store.clone(), NoApps, files);
-    let list_id = services.todos.create_list("清单").unwrap();
-    let photo = services
-        .todos
-        .create_item(&list_id, new_todo("photoshop"))
-        .unwrap();
-    let shell = services
-        .todos
-        .create_item(&list_id, new_todo("powershell"))
-        .unwrap();
+    let photo = services.notes.create(&note_input("photoshop")).unwrap().id;
+    let shell = services.notes.create(&note_input("powershell")).unwrap().id;
 
     search.submit(Surface::Panel, "other").unwrap();
     for _ in 0..5 {
-        search.record_open(&UsageKey::Todo(photo.clone()));
+        search.record_open(&UsageKey::Note(photo.clone()));
     }
-    assert_eq!(search.usage_count(&UsageKey::Todo(photo.clone())), 5);
+    assert_eq!(search.usage_count(&UsageKey::Note(photo.clone())), 5);
     assert_eq!(
-        search.usage_query_count(&UsageKey::Todo(photo.clone()), "ps"),
+        search.usage_query_count(&UsageKey::Note(photo.clone()), "ps"),
         0
     );
 
     search.submit(Surface::Panel, "ps").unwrap();
-    search.record_open(&UsageKey::Todo(shell.clone()));
+    search.record_open(&UsageKey::Note(shell.clone()));
     let ranked = search.submit(Surface::Panel, "ps").unwrap();
     let names = labels(&ranked);
     let photo_at = names
@@ -965,21 +968,21 @@ fn per_query_count_beats_plain_count_within_the_same_match_kind() {
     assert_eq!(shell_kind, photo_kind);
 
     search.submit(Surface::Panel, "pow").unwrap();
-    search.record_open(&UsageKey::Todo(shell.clone()));
+    search.record_open(&UsageKey::Note(shell.clone()));
     assert_eq!(
-        search.usage_query_count(&UsageKey::Todo(shell.clone()), "pow"),
+        search.usage_query_count(&UsageKey::Note(shell.clone()), "pow"),
         1
     );
     assert_eq!(
-        search.usage_query_count(&UsageKey::Todo(shell.clone()), "ps"),
+        search.usage_query_count(&UsageKey::Note(shell.clone()), "ps"),
         1
     );
     assert_eq!(
-        search.usage_query_count(&UsageKey::Todo(photo.clone()), "ps"),
+        search.usage_query_count(&UsageKey::Note(photo.clone()), "ps"),
         0
     );
     assert_eq!(
-        search.usage_query_count(&UsageKey::Todo(photo.clone()), "pow"),
+        search.usage_query_count(&UsageKey::Note(photo.clone()), "pow"),
         0
     );
 
@@ -994,7 +997,6 @@ fn per_query_count_beats_plain_count_within_the_same_match_kind() {
     let (again, _) = dispatch(
         store,
         Services {
-            todos: services.todos.clone(),
             notes: services.notes.clone(),
             shelves: None,
         },
@@ -1021,17 +1023,13 @@ fn query_does_not_read_the_file_and_follows_memory_updates() {
     let (_temp, store) = open_store();
     let (files, _) = script(file_result(FileSource::Everything, Vec::new()));
     let (dispatch, _, services) = ready(store.clone(), NoApps, files);
-    let list_id = services.todos.create_list("清单").unwrap();
-    let item_id = services
-        .todos
-        .create_item(&list_id, new_todo("磁盘旧标题"))
-        .unwrap();
+    let item_id = services.notes.create(&note_input("磁盘旧标题")).unwrap().id;
     assert_eq!(
         labels(&dispatch.submit(Surface::Panel, "磁盘旧标题").unwrap()),
         vec!["磁盘旧标题"]
     );
     let path = store
-        .document_path(&DocumentId::Todo(list_id.clone()))
+        .document_path(&DocumentId::Note(item_id.clone()))
         .unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, raw.replace("磁盘旧标题", "磁盘新标题")).unwrap();
@@ -1047,7 +1045,14 @@ fn query_does_not_read_the_file_and_follows_memory_updates() {
             .iter()
             .all(|row| row.group == SearchGroup::WebSearch)
     );
-    services.todos.rename_item(&item_id, "磁盘新标题").unwrap();
+    services
+        .notes
+        .save(
+            &item_id,
+            services.notes.get(&item_id).unwrap().revision,
+            &note_input("磁盘新标题"),
+        )
+        .unwrap();
     assert!(
         dispatch
             .submit(Surface::Panel, "磁盘旧标题")
@@ -1063,7 +1068,7 @@ fn query_does_not_read_the_file_and_follows_memory_updates() {
 }
 
 #[test]
-fn interrupted_move_indexes_one_todo() {
+fn interrupted_move_indexes_neither_legacy_copy() {
     let (_temp, store) = open_store();
     write_todo(
         &store,
@@ -1087,12 +1092,7 @@ fn interrupted_move_indexes_one_todo() {
         MissingIcons,
     );
     dispatch.build().unwrap();
-    let ids = dispatch.resident_todo_ids();
-    assert_eq!(ids, vec!["item".to_owned()]);
-    assert_eq!(
-        labels(&dispatch.submit(Surface::Panel, "新").unwrap()),
-        vec!["新"]
-    );
+    assert!(labels(&dispatch.submit(Surface::SearchBar, "新").unwrap()).is_empty());
     assert!(
         dispatch
             .submit(Surface::Panel, "旧")
@@ -1331,7 +1331,6 @@ fn shelf_web_refs_appear_after_notes_and_before_files() {
     let (dispatch, now) = dispatch(
         store,
         Services {
-            todos: services.todos,
             notes: services.notes,
             shelves: Some(shelves),
         },
@@ -1418,7 +1417,6 @@ fn shelf_web_page_matches_its_title_and_its_url_once() {
     let (dispatch, _) = dispatch(
         store,
         Services {
-            todos: services.todos,
             notes: services.notes,
             shelves: Some(shelves),
         },
@@ -1589,7 +1587,6 @@ fn shelf_file_is_not_repeated_in_the_file_group() {
     let (dispatch, now) = dispatch(
         store,
         Services {
-            todos: services.todos,
             notes: services.notes,
             shelves: Some(shelves),
         },

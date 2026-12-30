@@ -35,7 +35,7 @@ fn open(dark: bool) -> (Panel, Rc<MinimalSoftwareWindow>) {
     window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
     let ui = Panel::new().expect("panel");
     ui.set_dark(dark);
-    ui.set_tab(4);
+    ui.set_tab(3);
     let data = ui.global::<SettingsPageData>();
     let titles = |items: &[&str]| {
         let titles: Vec<slint::SharedString> = items.iter().copied().map(Into::into).collect();
@@ -45,7 +45,6 @@ fn open(dark: bool) -> (Panel, Rc<MinimalSoftwareWindow>) {
     data.set_theme_titles(titles(&["明", "暗", "跟随系统"]));
     data.set_engine_titles(titles(&["Google", "必应", "百度"]));
     data.set_hotkey("Ctrl+Alt+M".into());
-    data.set_snooze_days("3".into());
     data.set_data_dir(r"C:\Users\me\Documents\Lanwork".into());
     ui.show().expect("show");
     slint::platform::update_timers_and_animations();
@@ -131,16 +130,42 @@ fn each_control_asks_for_its_own_change_and_does_not_flip_by_itself() {
     assert_eq!(data.get_engine(), 0, "搜索引擎不自己换");
 }
 
+fn press_key(ui: &Panel, text: slint::SharedString) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn type_into_field(ui: &Panel, box_rect: &SettingsLayoutBox, text: &str) {
+    click(
+        ui,
+        box_rect.x + box_rect.w / 2.0,
+        box_rect.y + box_rect.h / 2.0,
+    );
+    for _ in 0..10 {
+        press_key(ui, slint::platform::Key::Backspace.into());
+        press_key(ui, slint::platform::Key::Delete.into());
+    }
+    press_key(ui, text.into());
+}
+
 #[test]
 fn quiet_hours_and_the_other_sections_keep_their_own_controls() {
-    let (ui, _window) = open(false);
+    let (ui, window) = open(false);
     let data = ui.global::<SettingsPageData>();
     let quiet = Rc::new(RefCell::new(Vec::new()));
+    let starts = Rc::new(RefCell::new(Vec::new()));
+    let ends = Rc::new(RefCell::new(Vec::new()));
     let startup = Rc::new(RefCell::new(Vec::new()));
     let sections = Rc::new(RefCell::new(Vec::new()));
     {
         let quiet = Rc::clone(&quiet);
         data.on_set_quiet(move |value| quiet.borrow_mut().push(value));
+        let starts = Rc::clone(&starts);
+        data.on_commit_quiet_start(move |value| starts.borrow_mut().push(value.to_string()));
+        let ends = Rc::clone(&ends);
+        data.on_commit_quiet_end(move |value| ends.borrow_mut().push(value.to_string()));
         let startup = Rc::clone(&startup);
         data.on_set_launch_at_startup(move |value| startup.borrow_mut().push(value));
         let sections = Rc::clone(&sections);
@@ -149,20 +174,84 @@ fn quiet_hours_and_the_other_sections_keep_their_own_controls() {
 
     open_section(&ui, 1.0);
     assert_eq!(*sections.borrow(), [1]);
+    pump(&ui, &window);
+    assert!(data.get_quiet_row().shown);
+    assert!(data.get_quiet_switch().shown);
+    assert!(!data.get_quiet_start_box().shown);
+    assert!(!data.get_quiet_end_box().shown);
+
     click(&ui, CONTROL_X + 20.0, row_center(0.0));
     click(&ui, CONTROL_X + 20.0, row_center(0.0));
     assert_eq!(*quiet.borrow(), [true, true]);
     assert!(!data.get_quiet_on(), "安静时段不自己打开");
-    assert!(startup.borrow().is_empty(), "待办页点不到开机启动");
+    assert!(startup.borrow().is_empty(), "通知页点不到开机启动");
 
     data.set_quiet_on(true);
     data.set_quiet_start("22:00".into());
     data.set_quiet_end("08:00".into());
+    for (phys_w, phys_h, scale, logical_w, logical_h) in [
+        (WIDTH, HEIGHT, 1.0_f32, WIDTH as f32, HEIGHT as f32),
+        (634, 440, 1.0_f32, 634.0, 440.0),
+        (1140, 840, 1.5_f32, 760.0, 560.0),
+    ] {
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        let size = slint::PhysicalSize::new(phys_w, phys_h);
+        window.set_size(size);
+        ui.window().set_size(size);
+        ui.set_panel_width(logical_w);
+        ui.set_panel_height(logical_h);
+        pump(&ui, &window);
+        let row = data.get_quiet_row();
+        let sw = data.get_quiet_switch();
+        let start = data.get_quiet_start_box();
+        let end = data.get_quiet_end_box();
+        assert!(row.shown && sw.shown && start.shown && end.shown);
+        assert_apart("安静开关和开始框", &sw, &start);
+        assert_apart("开始框和结束框", &start, &end);
+        assert!(
+            end.x + end.w <= row.x + row.w + 0.5,
+            "结束框超出右缘 ({scale}x): {} > {}",
+            end.x + end.w,
+            row.x + row.w
+        );
+    }
+
+    // 回到 1x 标准尺寸验证键盘输入、Esc 取消和失败回滚。
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    let size = slint::PhysicalSize::new(WIDTH, HEIGHT);
+    window.set_size(size);
+    ui.window().set_size(size);
+    ui.set_panel_width(WIDTH as f32);
+    ui.set_panel_height(HEIGHT as f32);
+    pump(&ui, &window);
+
+    let start_box = data.get_quiet_start_box();
+    let end_box = data.get_quiet_end_box();
+    type_into_field(&ui, &start_box, "21:30");
+    press_key(&ui, slint::platform::Key::Return.into());
+    assert_eq!(*starts.borrow(), ["21:30"]);
+
+    type_into_field(&ui, &end_box, "07:45");
+    press_key(&ui, slint::platform::Key::Return.into());
+    assert_eq!(*ends.borrow(), ["07:45"]);
+
+    type_into_field(&ui, &start_box, "25:00");
+    press_key(&ui, slint::platform::Key::Escape.into());
+    assert_eq!(starts.borrow().len(), 1, "Esc 不提交开始时间");
+
+    // 模拟非法提交后 Rust 递增 field-reset 恢复原值。
+    data.set_field_reset(data.get_field_reset() + 1);
     slint::platform::update_timers_and_animations();
+    press_key(&ui, slint::platform::Key::Return.into());
+    assert_eq!(starts.borrow().last().map(String::as_str), Some("22:00"));
+
     click(&ui, CONTROL_X + 20.0, row_center(0.0));
     assert_eq!(quiet.borrow().last(), Some(&false));
 
     open_section(&ui, 2.0);
+    assert_eq!(data.get_section(), 2, "数据页索引保持 2");
     click(&ui, CONTROL_X + 20.0, row_center(0.0));
     assert_eq!(quiet.borrow().len(), 3, "数据页没有安静时段开关");
     assert!(startup.borrow().is_empty());
@@ -249,6 +338,7 @@ fn backup_export_and_import_buttons_ask_and_do_not_run_when_disabled() {
         .map(|index| ImportLine {
             text: format!("第 {index} 行").into(),
             heading: index % 3 == 0,
+            warning: false,
         })
         .collect();
     data.set_import_lines(ModelRc::new(VecModel::from(lines)));
@@ -438,10 +528,13 @@ fn backup_restore_sits_on_the_row_and_stays_quiet_while_confirming() {
 
 fn draw(window: &Rc<MinimalSoftwareWindow>) {
     window.request_redraw();
+    let size = window.size();
+    let w = size.width as usize;
+    let h = size.height as usize;
     let _ = window.draw_if_needed(|renderer| {
         use slint::platform::software_renderer::Rgb565Pixel;
-        let mut buffer = vec![Rgb565Pixel(0); (WIDTH * HEIGHT) as usize];
-        renderer.render(&mut buffer, WIDTH as usize);
+        let mut buffer = vec![Rgb565Pixel(0); w * h];
+        renderer.render(&mut buffer, w);
     });
 }
 
@@ -797,4 +890,85 @@ fn catalog_shots() {
     wall.set_content_height(120.);
     wall.show().unwrap();
     paint("recent", 940, 320);
+}
+
+#[test]
+#[ignore]
+fn notification_shots() {
+    let (ui, window) = open(false);
+    let data = ui.global::<SettingsPageData>();
+    let dir = std::env::var("LANWORK_NOTIFY_SHOTS").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    ui.set_tab_titles(ModelRc::new(VecModel::from(
+        lanwork_core::panel::PanelTab::ALL
+            .iter()
+            .map(|t| slint::SharedString::from(t.title()))
+            .collect::<Vec<_>>(),
+    )));
+    let paint = |name: &str,
+                 dark: bool,
+                 quiet_on: bool,
+                 error: &str,
+                 logical_w: f32,
+                 logical_h: f32,
+                 scale: f32| {
+        let phys_w = (logical_w * scale).round() as usize;
+        let phys_h = (logical_h * scale).round() as usize;
+        ui.set_dark(dark);
+        ui.set_acrylic(false);
+        ui.set_solid_color(slint::Color::from_argb_encoded(
+            0xff000000 | lanwork_core::shell::solid_rgb(dark),
+        ));
+        ui.set_error(error.into());
+        data.set_quiet_on(quiet_on);
+        data.set_quiet_start(if quiet_on { "22:00" } else { "" }.into());
+        data.set_quiet_end(if quiet_on { "08:00" } else { "" }.into());
+        data.set_field_reset(data.get_field_reset() + 1);
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        let size = slint::PhysicalSize::new(phys_w as u32, phys_h as u32);
+        window.set_size(size);
+        ui.window().set_size(size);
+        ui.set_panel_width(logical_w);
+        ui.set_panel_height(logical_h);
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        let _ = window.draw_if_needed(|renderer| {
+            use slint::platform::software_renderer::PremultipliedRgbaColor;
+            let mut buf = vec![PremultipliedRgbaColor::default(); phys_w * phys_h];
+            renderer.render(&mut buf, phys_w);
+        });
+        data.set_layout_tick(data.get_layout_tick() + 1);
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        assert!(window.draw_if_needed(|renderer| {
+            use slint::platform::software_renderer::PremultipliedRgbaColor;
+            let mut buf = vec![PremultipliedRgbaColor::default(); phys_w * phys_h];
+            renderer.render(&mut buf, phys_w);
+            let mut bytes = format!("P6\n{phys_w} {phys_h}\n255\n").into_bytes();
+            for p in buf {
+                bytes.extend_from_slice(&[p.red, p.green, p.blue]);
+            }
+            std::fs::write(format!("{dir}/{name}.ppm"), bytes).unwrap();
+        }));
+    };
+    open_section(&ui, 1.0);
+    paint("notify-off-light", false, false, "", 760.0, 560.0, 1.0);
+    paint("notify-on-light", false, true, "", 760.0, 560.0, 1.0);
+    paint("notify-off-dark", true, false, "", 760.0, 560.0, 1.0);
+    paint("notify-on-dark", true, true, "", 760.0, 560.0, 1.0);
+    paint("notify-narrow-on-light", false, true, "", 634.0, 440.0, 1.0);
+    paint("notify-narrow-on-dark", true, true, "", 634.0, 440.0, 1.0);
+    paint(
+        "notify-narrow-error-light",
+        false,
+        true,
+        "时间格式是 HH:MM",
+        634.0,
+        440.0,
+        1.0,
+    );
+    paint("notify-hidpi-150-light", false, true, "", 760.0, 560.0, 1.5);
+    paint("notify-hidpi-150-dark", true, true, "", 760.0, 560.0, 1.5);
 }

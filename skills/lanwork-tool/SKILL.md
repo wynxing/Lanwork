@@ -4,7 +4,7 @@ description: >-
   为 Lanwork（Windows 11，Rust + Slint）编写、修改或打包可导入的悬浮窗工具（manifest.toml 与 Lua 5.4）。
   用户要做工具、问清单字段、组件、权限、http/密钥、导入错误或打包方式时使用。
   先读 docs/tool-dev-guide.md，再按最小权限写能通过导入校验的文件夹或 zip。
-  不要用在 Lanwork 本体（搜索、待办页、便签、收纳、设置）上，也不要发明指南里没有的 API。
+  不要用在 Lanwork 本体（搜索、便签、收纳、设置）上，也不要发明指南里没有的 API。
 ---
 
 # Lanwork 悬浮窗工具
@@ -13,7 +13,7 @@ description: >-
 
 ## 工作顺序
 
-1. 先问清这扇窗口要显示什么、用户点什么、要不要记住、要不要待办、通知、网络和密钥。用户没说的权限不要加。
+1. 先问清这扇窗口要显示什么、用户点什么、要不要记住、要不要通知、网络和密钥。用户没说的权限不要加。
 2. 只声明用到的服务。能用计时组件完成的倒数，不要声明 `timer`。不联网就不要 `http` 和 `secret`。
 3. 按下面的模板写 `manifest.toml` 和入口脚本。组件只用 `text`、`button`、`timer`、`progress`。
 4. 打包成文件夹，或根上带清单的 zip。告诉用户怎么导入，见文末。
@@ -150,17 +150,17 @@ timer.every(300, refresh)
 | `timer` | `timer.every` `timer.after` `timer.cancel` | 定时刷新 |
 | `notify` | `notify.send(title, body)` | 发送通知 |
 | `storage` | `storage.get` `storage.set` | 保存这个工具自己的数据 |
-| `todo.read` | `todo.list` `on_todos_changed` | 读取你的待办 |
-| `todo.complete` | `todo.complete(id)` | 完成你的待办 |
 | `http` | `http.request({ method = "GET" 或 "POST", url = "...", secret 或 secrets = 可省略, body = POST 时的 JSON 字符串 }, fn)` | 每个域名一句「访问 <主机名>」。`post = true` 时再加「向 <主机> 提交数据」。每个固定请求头一句「请求头 <名称>: <值>」 |
 | `secret` | 没有读取函数。只在 `http.request` 里按 id 附带 | 「使用你填写的 <名称>，请求头 <名称>」。有前缀再接「，前缀 <前缀>」 |
 | `[[login]]` | `login.fetch("id", fn)`。不是 `services` 里的名字。回调里是 `values` | 「读取本机文件 ~/路径 中的 名称，发往 地址」，加上请求头和「交给脚本：字段名」 |
+
+旧工具的 `todo.read`、`todo.complete` 仅供识别原清单。调用已声明的待办服务会返回 `nil, "待办接口已停用"`，不再触发 `on_todos_changed`。新工具不要声明这两项。
 
 `http` 只发往已声明的主机。GET 可以发。POST 要清单里 `post = true`，`body` 用 `json.encode` 得到的 JSON 字符串，不超过 64 KiB。宿主写 `Content-Type: application/json`。不跟随重定向，同一台主机上的也不跟随。不附带密钥的明文 `http` 不发送，回调里的 `error` 是「不允许明文 http」。附带密钥时必须是 `https`。没填密钥时回调里的 `error` 是「未填写密钥」，请求不会发出。一次请求可以带多个密钥，最多 8 个，每个进清单里写死的头。脚本不能另选请求头，也不能另加请求头。`login.fetch` 登录过期是「登录已过期」，正文解析不了或提取类型对不上是「数据无效」。
 
 标准库只有 `string`、`table`、`math`、`utf8`，外加基础函数。没有 `io`、`os`、`package`、`debug`、`coroutine`、`require`、`load`、`print`。
 
-回调：`on_load`、`on_unload`、`on_click`、`on_timer`、`on_todos_changed`。一次回调最长约 1 秒。
+回调：`on_load`、`on_unload`、`on_click`、`on_timer`。一次回调最长约 1 秒。
 
 ## 硬性限制
 
@@ -182,7 +182,7 @@ timer.every(300, refresh)
 
 声明了密钥时，这一行的「⋯」里有「填写密钥」。掩码输入，不回显。保存之后，已经打开的窗口会重载并再跑 `on_load`。
 
-悬浮窗可以拖动、钉住、贴边，并和便签、收纳、待办叠页。展开时来源行是「应用 · 工具名」。窗口已经开着时再点「悬浮」不会重新加载。要看新脚本，先关掉再打开，或再导入一次。
+悬浮窗可以拖动、钉住、贴边，并和便签、收纳叠页。展开时来源行是「应用 · 工具名」。窗口已经开着时再点「悬浮」不会重新加载。要看新脚本，先关掉再打开，或再导入一次。
 
 ## 自检
 

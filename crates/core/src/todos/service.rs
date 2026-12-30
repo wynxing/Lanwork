@@ -110,6 +110,10 @@ impl crate::storage::MemoryReload for Service {
         // 清单还没载入时也丢掉悬浮窗缓存。导入可能已经删掉 `todo-float.json`。
         super::float_file::forget(&self.float_cache);
         super::remind_sent::forget(&self.sent_cache);
+        if self.legacy_snapshot {
+            self.refresh_legacy_snapshot();
+            return Ok(());
+        }
         let loaded = lock_mutex(&self.state).loaded;
         if !loaded {
             return Ok(());
@@ -120,6 +124,7 @@ impl crate::storage::MemoryReload for Service {
 
 pub(crate) struct Service {
     store: Store,
+    legacy_snapshot: bool,
     op: Mutex<()>,
     /// 清除记录的读改写。不和 `op` 嵌套，收纳线程可以在待办操作之外确认记录。
     pending: Mutex<()>,
@@ -135,8 +140,19 @@ pub(crate) struct Service {
 
 impl Service {
     pub(crate) fn open(store: Store) -> Arc<Self> {
+        Self::new(store, false)
+    }
+
+    pub(crate) fn legacy_snapshot(store: Store) -> Arc<Self> {
+        let service = Self::new(store, true);
+        service.refresh_legacy_snapshot();
+        service
+    }
+
+    fn new(store: Store, legacy_snapshot: bool) -> Arc<Self> {
         let service = Arc::new(Self {
             store,
+            legacy_snapshot,
             op: Mutex::new(()),
             pending: Mutex::new(()),
             state: Mutex::new(State {
@@ -173,6 +189,27 @@ impl Service {
 
     pub(crate) fn store(&self) -> Store {
         self.store.clone()
+    }
+
+    // 历史数据不能阻塞打开数据页。兼容视图不缓存上次导入前的旧条目。
+    fn refresh_legacy_snapshot(&self) {
+        let _op = lock_mutex(&self.op);
+        let lists = match self
+            .store
+            .snapshot_collection::<TodoList>(CollectionKind::Todos)
+        {
+            Ok(loaded) => loaded
+                .files
+                .into_iter()
+                .filter(|f| is_supported_schema(f.value.schema_version) && f.id == f.value.id)
+                .map(|f| f.value)
+                .collect(),
+            Err(_) => {
+                self.store.log_warn("历史待办读取失败，原文件保留");
+                Vec::new()
+            }
+        };
+        self.set_lists(lists);
     }
 
     pub(crate) fn load(&self) -> Result<(), TodoError> {

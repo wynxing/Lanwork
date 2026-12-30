@@ -40,6 +40,14 @@ impl TodoCommands {
     }
 
     #[must_use]
+    /// 存储启动后为旧读取方构建内存快照。加载和重载不清理、不隔离、不修复旧清单。
+    pub fn open_legacy_snapshot(store: Store) -> Self {
+        Self {
+            service: Service::legacy_snapshot(store),
+        }
+    }
+
+    #[must_use]
     pub fn store(&self) -> Store {
         self.service.store()
     }

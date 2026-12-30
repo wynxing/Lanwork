@@ -334,7 +334,7 @@ fn group_order_trait_can_reorder_without_being_the_default() {
 }
 
 #[test]
-fn same_matcher_covers_an_app_name_and_a_todo_title() {
+fn same_matcher_covers_an_app_name_and_a_note_title() {
     let mut index = MatchIndex::new();
     index.insert(1, &[name("微信")]);
     index.insert(2, &[name("给微信回复")]);
@@ -533,35 +533,35 @@ fn display_slots_fill_eight_per_group_then_the_remainder_in_group_order() {
 
     let groups = [
         group(SearchGroup::Application, 10),
-        group(SearchGroup::Todo, 10),
         group(SearchGroup::Note, 10),
+        group(SearchGroup::Shelf, 10),
     ];
     let shown = allocate_display(&groups);
     assert_eq!(
         counts(&shown),
         vec![
             (SearchGroup::Application, 8),
-            (SearchGroup::Todo, 8),
-            (SearchGroup::Note, 4)
+            (SearchGroup::Note, 8),
+            (SearchGroup::Shelf, 4)
         ]
     );
 
     let two = [
         group(SearchGroup::Application, 30),
-        group(SearchGroup::Todo, 30),
+        group(SearchGroup::Note, 30),
     ];
     assert_eq!(
         counts(&allocate_display(&two)),
-        vec![(SearchGroup::Application, 12), (SearchGroup::Todo, 8)]
+        vec![(SearchGroup::Application, 12), (SearchGroup::Note, 8)]
     );
 
     let short_then_long = [
         group(SearchGroup::Application, 3),
-        group(SearchGroup::Todo, 100),
+        group(SearchGroup::Note, 100),
     ];
     assert_eq!(
         counts(&allocate_display(&short_then_long)),
-        vec![(SearchGroup::Application, 3), (SearchGroup::Todo, 17)]
+        vec![(SearchGroup::Application, 3), (SearchGroup::Note, 17)]
     );
 
     let only = [group(SearchGroup::File, 25)];
@@ -595,8 +595,8 @@ fn display_slots_fill_eight_per_group_then_the_remainder_in_group_order() {
     let six = [
         group(SearchGroup::Browser, 100),
         group(SearchGroup::Application, 100),
-        group(SearchGroup::Todo, 100),
         group(SearchGroup::Note, 100),
+        group(SearchGroup::Shelf, 100),
         group(SearchGroup::File, 100),
         group(SearchGroup::Folder, 100),
     ];
@@ -605,15 +605,15 @@ fn display_slots_fill_eight_per_group_then_the_remainder_in_group_order() {
         vec![
             (SearchGroup::Browser, 8),
             (SearchGroup::Application, 8),
-            (SearchGroup::Todo, 4),
+            (SearchGroup::Note, 4),
         ]
     );
 
     let sparse = [
         group(SearchGroup::Browser, 1),
         group(SearchGroup::Application, 1),
-        group(SearchGroup::Todo, 1),
         group(SearchGroup::Note, 1),
+        group(SearchGroup::Shelf, 1),
         group(SearchGroup::File, 1),
         group(SearchGroup::Folder, 1),
     ];
@@ -626,14 +626,14 @@ fn display_slots_fill_eight_per_group_then_the_remainder_in_group_order() {
             items: vec![7u64, 8, 9],
         },
         RankedGroup {
-            group: SearchGroup::Todo,
+            group: SearchGroup::Note,
             items: Vec::new(),
         },
-        group(SearchGroup::Note, 30),
+        group(SearchGroup::Shelf, 30),
     ];
     assert_eq!(
         counts(&allocate_display(&with_gap)),
-        vec![(SearchGroup::Application, 3), (SearchGroup::Note, 17)]
+        vec![(SearchGroup::Application, 3), (SearchGroup::Shelf, 17)]
     );
 }
 

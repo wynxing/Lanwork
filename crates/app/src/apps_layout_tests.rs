@@ -32,7 +32,7 @@ fn open() -> Panel {
     let ui = Panel::new().expect("panel");
     ui.set_panel_width(760.0);
     ui.set_panel_height(560.0);
-    ui.set_tab(3);
+    ui.set_tab(2);
     ui.window().set_size(slint::PhysicalSize::new(760, 560));
     ui.show().expect("show");
     slint::platform::update_timers_and_animations();
