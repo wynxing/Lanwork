@@ -96,7 +96,7 @@ export global SettingsPageData {
     in property <string> legacy-zip-action: "选择备份 ZIP";
     in property <bool> legacy-zip-enabled: true;
     in property <string> legacy-status: "";
-    in property <string> legacy-zip-status: "不导入、不还原";
+    in property <string> legacy-zip-status: "";
     in property <bool> legacy-zip-error: false;
     in property <string> legacy-detail: "";
     in property <bool> legacy-error: false;
@@ -737,7 +737,7 @@ component DataPage inherits Rectangle {
                 }
             }
 
-            Text {
+            if SettingsPageData.legacy-zip-status != "": Text {
                 x: 120px;
                 width: max(0px, parent.width - 120px - legacy-zip-btn.width - 8px);
                 height: parent.height - 1px;

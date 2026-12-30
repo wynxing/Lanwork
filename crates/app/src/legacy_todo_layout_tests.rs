@@ -372,6 +372,25 @@ fn legacy_todo_layout_fits_on_normal_narrow_and_hidpi_without_overlap() {
 }
 
 #[test]
+fn legacy_todo_app_module_logs_only_categories_and_counts() {
+    let source = include_str!("settings_page/legacy.rs");
+    for forbidden in [
+        "status.detail",
+        "log_warn(&format!",
+        "dest.display()",
+        "package.display()",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "legacy.rs 日志包含禁用片段：{forbidden}"
+        );
+    }
+    assert!(source.contains("legacy_todo_start_failure_log"));
+    assert!(source.contains("legacy_todo_export_error_log"));
+    assert!(source.contains("legacy_todo_error_category"));
+}
+
+#[test]
 fn legacy_todo_ui_separates_local_and_zip_status_properties() {
     let (ui, window) = open(false, 760.0, 560.0, 1.0);
     let mut state = LegacyTodoState::default();
