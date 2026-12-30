@@ -118,6 +118,11 @@ fn default_schema() -> u32 {
     SCHEMA_VERSION
 }
 
+// 旧版写出单条 todoId 时也可能带有显式空值 todoIds。非数组仍报错。
+fn legacy_links<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ShelfFile {
     #[serde(rename = "schemaVersion", default = "default_schema")]
@@ -131,7 +136,12 @@ pub(crate) struct ShelfFile {
     /// 只读：写成 `todoIds` 之前的文件里的单条关联。写入时不再写这个字段。
     #[serde(rename = "todoId", default, skip_serializing)]
     legacy_todo_id: Option<String>,
-    #[serde(rename = "todoIds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "todoIds",
+        default,
+        deserialize_with = "legacy_links",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     todo_ids: Vec<String>,
     #[serde(rename = "noteIds", default, skip_serializing_if = "Vec::is_empty")]
     note_ids: Vec<String>,

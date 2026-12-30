@@ -1301,13 +1301,13 @@ pub(crate) fn audit_local_legacy(store: &Store) -> LegacyAudit {
                 continue;
             }
             let rel = format!("shelves/{name}");
-            if let Ok(bytes) = storage::fs_read(&entry.path)
-                && let Err(err) = package::check_document(&bytes)
-            {
-                collector.unreadable_files.push(UnreadableFile {
-                    file: rel,
-                    reason: err.to_string(),
-                });
+            let check = storage::fs_read(&entry.path)
+                .map_err(|_| "无法读取收纳分组".to_owned())
+                .and_then(|bytes| validate_restore_shelf(&bytes));
+            if let Err(reason) = check {
+                collector
+                    .unreadable_files
+                    .push(UnreadableFile { file: rel, reason });
             }
         }
     }
@@ -1325,6 +1325,14 @@ pub(crate) fn audit_local_legacy(store: &Store) -> LegacyAudit {
     }
 
     finish_audit(collector, files)
+}
+
+// 预览和应用必须能用运行时收纳模型重载。独立提取仍只读取历史关联。
+fn validate_restore_shelf(bytes: &[u8]) -> Result<(), String> {
+    package::check_document(bytes).map_err(|err| err.to_string())?;
+    serde_json::from_slice::<crate::shelves::ShelfFile>(bytes)
+        .map(|_| ())
+        .map_err(|_| "收纳分组格式无效".to_owned())
 }
 
 pub(crate) fn audit_package_legacy(files: &[StoredFile]) -> LegacyAudit {
@@ -1355,6 +1363,13 @@ pub(crate) fn audit_package_legacy(files: &[StoredFile]) -> LegacyAudit {
                 legacy_files.insert(file.name.clone(), file.bytes.clone());
             }
             Ok(Kind::Shelf) => {
+                if let Err(reason) = validate_restore_shelf(&file.bytes) {
+                    collector.unreadable_files.push(UnreadableFile {
+                        file: file.name.clone(),
+                        reason,
+                    });
+                    continue;
+                }
                 let shelf_id = file_id_from_rel(&file.name);
                 collector.ingest_shelf_bytes(&file.name, &shelf_id, &file.bytes);
             }

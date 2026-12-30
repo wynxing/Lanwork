@@ -446,3 +446,70 @@ fn legacy_snapshot_never_quarantines_unreadable_or_future_lists() {
     }
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), files.len());
 }
+
+#[test]
+fn legacy_single_link_with_null_array_survives_live_restore_and_reopen() {
+    use lanwork_core::{shelves::ShelfCommands, storage::BootHooks};
+    let temp = TempDir::new("null-links");
+    let src = open_store(&temp.0, "source");
+    let raw = r#"{"schemaVersion":1,"id":"s1","name":"资料","todoId":"t1","todoIds":null,"noteIds":["n1"]}"#;
+    write_json(&src.data_dir().join("shelves/s1.json"), raw);
+    write_json(
+        &src.data_dir().join("todos/old.json"),
+        &todo_list_json("old", "旧清单", "t1", "记录"),
+    );
+    let zip = temp.0.join("old.zip");
+    BackupCommands::open(src).export(&zip, 1000).unwrap();
+    for first in [true, false] {
+        let live = open_store(&temp.0, "live");
+        let mut hooks = BootHooks::new();
+        BackupCommands::register_boot_hooks(&mut hooks);
+        live.boot(hooks).unwrap();
+        let shelves = ShelfCommands::open(live.clone()).unwrap();
+        let backup = BackupCommands::open(live.clone());
+        if first {
+            let preview = backup.prepare_import_preserving_legacy_todos(&zip).unwrap();
+            backup
+                .confirm_import_preserving_legacy_todos(&zip, &preview, 6000)
+                .unwrap();
+        }
+        let groups = shelves.list().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].todo_ids, ["t1"]);
+        assert_eq!(groups[0].note_ids, ["n1"]);
+        assert_eq!(
+            std::fs::read_to_string(live.data_dir().join("shelves/s1.json")).unwrap(),
+            raw
+        );
+        let report = backup.inspect_legacy_todos().unwrap();
+        assert!(report.complete);
+        assert_eq!(report.shelf_links, 1);
+    }
+}
+
+#[test]
+fn unreadable_shelf_in_zip_is_rejected_before_changes_but_links_remain_extractable() {
+    let temp = TempDir::new("bad-shelf");
+    let source = open_store(&temp.0, "source");
+    let raw = r#"{"schemaVersion":1,"name":"资料","todoId":"t1","refs":42}"#;
+    write_json(&source.data_dir().join("shelves/s1.json"), raw);
+    let zip = temp.0.join("invalid.zip");
+    BackupCommands::open(source).export(&zip, 1000).unwrap();
+    let live = open_store(&temp.0, "live");
+    let backup = BackupCommands::open(live.clone());
+    let original = live.data_dir().join("shelves/s2.json");
+    write_json(&original, r#"{"name":"原组"}"#);
+    assert!(backup.prepare_import_preserving_legacy_todos(&zip).is_err());
+    assert!(backup.import_preserving_legacy_todos(&zip, 2000).is_err());
+    assert_eq!(
+        std::fs::read_to_string(original).unwrap(),
+        r#"{"name":"原组"}"#
+    );
+    assert!(!live.data_dir().join("import.pending").exists());
+    assert!(!live.backups_dir().join("import-2000.zip").exists());
+    let target = temp.0.join("links.json");
+    backup
+        .export_legacy_todos_from_package(&zip, &target, 2001)
+        .unwrap();
+    assert!(std::fs::read_to_string(target).unwrap().contains("t1"));
+}

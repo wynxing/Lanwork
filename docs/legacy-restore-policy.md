@@ -65,3 +65,7 @@
 - 本 PR 仅修改 `crates/core/src/backup`、新增对应集成测试及本文档。
 - 未改动 `crates/app` 设置页/导出界面、`docs/product.md`、待办行为及 `#219` 测量脚本。
 - 验证在 Linux 环境通过 Rust 单测与集成测试（以及外部 `lanwork-211-upgrade-tests` 验收副本切换到新入口）完成；未涉及 Windows 外壳与 Toast 实机交互。
+
+## 收纳兼容
+
+旧组的 `todoIds` 为 `null` 时按缺省数组处理，保留 `todoId` 的单项关联。受保护恢复按收纳服务实际使用的模型校验分组，无法加载的内容在预览阶段拒绝。只读提取仍可从其他字段损坏的分组中找回可解析的历史关联。

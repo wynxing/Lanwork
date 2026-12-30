@@ -264,6 +264,7 @@ impl SettingsPage {
     }
 
     fn push(&self, ui: &Panel) {
+        ui.set_hotkey_error(self.hotkey_error().unwrap_or_default().into());
         let rows = settings_rows(&self.commands.current());
         let data = ui.global::<SettingsPageData>();
         data.set_launch_at_startup(rows.launch_at_startup);

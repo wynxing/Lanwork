@@ -20,6 +20,7 @@ pub use favicon::{
     WEB_ICON_MAX_REDIRECTS, WEB_ICON_SOURCE_EDGE, fit_icon_edge, icon_cache_key, icon_candidates,
     load_web_icon, parse_icon_url, resolve_icon_redirect,
 };
+pub(crate) use model::ShelfFile;
 pub use model::{
     AddRefsOutcome, DEFAULT_GROUP_NAME, EXISTS_TIMEOUT, IncomingRef, IncomingWeb, MoveRefsOutcome,
     Shelf, ShelfRef, WebRef,

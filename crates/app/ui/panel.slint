@@ -26,6 +26,8 @@ export component Panel inherits Window {
     in-out property <int> tab;
 
     in property <string> error;
+    in property <string> hotkey-error;
+    out property <string> visible-error: error != "" ? error : hotkey-error;
 
     callback tab-selected(int);
     callback close-panel();
@@ -66,7 +68,7 @@ export component Panel inherits Window {
     out property <length> shelf-zone-x: spine-width;
     out property <length> shelf-zone-y: 0px;
     out property <length> shelf-zone-w: panel-width - spine-width;
-    out property <length> shelf-zone-h: panel-height - (error != "" ? 32px : 0px);
+    out property <length> shelf-zone-h: panel-height - (visible-error != "" ? 32px : 0px);
 
     property <Ink> c: LanworkTheme.palette(dark);
 
@@ -182,7 +184,7 @@ export component Panel inherits Window {
             x: 0px;
             y: 0px;
             width: root.spine-width;
-            height: parent.height - (root.error != "" ? 32px : 0px);
+            height: parent.height - (root.visible-error != "" ? 32px : 0px);
 
             changed has-focus => {
                 if self.has-focus && !root.rail-focused {
@@ -332,7 +334,7 @@ export component Panel inherits Window {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
             }
@@ -341,7 +343,7 @@ export component Panel inherits Window {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
             }
@@ -350,7 +352,7 @@ export component Panel inherits Window {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
                 escape => {
@@ -362,7 +364,7 @@ export component Panel inherits Window {
                 x: root.spine-width;
                 y: 0px;
                 width: parent.width - root.spine-width;
-                height: parent.height - (root.error != "" ? 32px : 0px);
+                height: parent.height - (root.visible-error != "" ? 32px : 0px);
                 c: root.c;
                 dark: root.dark;
                 escape => {
@@ -370,13 +372,14 @@ export component Panel inherits Window {
                 }
             }
 
-            if root.error != "": Rectangle {
+            if root.visible-error != "": Rectangle {
                 x: 0px;
                 y: parent.height - 32px;
                 width: parent.width;
                 height: 32px;
 
                 Rectangle {
+                    y: 0px;
                     width: parent.width;
                     height: 1px;
                     background: c.divider;
@@ -386,7 +389,7 @@ export component Panel inherits Window {
                     x: 20px;
                     width: parent.width - 40px;
                     height: parent.height;
-                    text: root.error;
+                    text: root.visible-error;
                     color: c.critical;
                     font-size: 13px;
                     vertical-alignment: center;
