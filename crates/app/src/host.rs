@@ -246,7 +246,9 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
         store.log_warn(&format!("热角轮询没有启动：{err}"));
     }
     crate::update::start(store.clone());
-    crate::remind::install(todos.clone(), config.clone(), store.clone(), installed);
+    // 通用通知初始化独立于待办提醒，且排在面板安装之后，避免启动期积压的点击被丢弃。
+    crate::toast::install(store.clone(), installed);
+    crate::remind::install(todos.clone(), config.clone(), store.clone());
 
     // 事件循环起来之后，给 winit 的隐藏目标窗口装上外部关闭。搜索条和面板的 WM_CLOSE 在各自的 install 里。
     let _ = slint::invoke_from_event_loop(crate::session_close::install);
