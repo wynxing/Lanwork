@@ -69,11 +69,16 @@ pub use tool_install::{
 pub(crate) use tool_install::{canonical_storage, card_bytes};
 
 pub use settings_page::{
-    HOT_CORNER_CHOICES, SettingsRows, StartupChange, THEME_CHOICES, WEB_ENGINE_CHOICES,
-    change_hot_corner, change_launch_at_startup, change_quiet_hours, change_snooze_days,
-    change_theme, change_web_search_engine, hot_corner_at, hot_corner_index, hot_corner_title,
-    hot_corner_titles, parse_snooze_days, settings_rows, startup_error_text, theme_at, theme_index,
-    theme_title, theme_titles, web_engine_at, web_engine_index, web_engine_titles,
+    HOT_CORNER_CHOICES, LEGACY_TODO_CHECKING, LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL,
+    LEGACY_TODO_ZIP_IDLE, LegacyTodoSource, LegacyTodoStartFailure, LegacyTodoState,
+    LegacyTodoStatus, LegacyTodoView, SettingsRows, StartupChange, THEME_CHOICES,
+    WEB_ENGINE_CHOICES, change_hot_corner, change_launch_at_startup, change_quiet_hours,
+    change_snooze_days, change_theme, change_web_search_engine, hot_corner_at, hot_corner_index,
+    hot_corner_title, hot_corner_titles, legacy_todo_error_category, legacy_todo_error_status,
+    legacy_todo_export_error_log, legacy_todo_export_status, legacy_todo_filename,
+    legacy_todo_has_local_data, legacy_todo_inspect_status, legacy_todo_start_failure_log,
+    parse_snooze_days, settings_rows, startup_error_text, theme_at, theme_index, theme_title,
+    theme_titles, web_engine_at, web_engine_index, web_engine_titles,
 };
 pub use shelf_dnd::{
     DragContinue, DropZone, EFFECT_COPY, EFFECT_LINK, EFFECT_MOVE, EFFECT_NONE, OUTGOING_EFFECTS,
