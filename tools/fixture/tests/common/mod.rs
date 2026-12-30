@@ -5,9 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lanwork_core::backup::BackupCommands;
 use lanwork_core::notes::NoteCommands;
 use lanwork_core::shelves::ShelfCommands;
-use lanwork_core::storage::{CollectionKind, Store, StorePaths};
+use lanwork_core::storage::{BootHooks, CollectionKind, Store, StorePaths};
 use lanwork_core::todos::{ListKind, TodoCommands};
 use lanwork_fixture::{GenerateReport, Scale};
 
@@ -137,10 +138,18 @@ pub fn find_corrupt_files(dir: &Path) -> Vec<PathBuf> {
 #[allow(dead_code)]
 pub fn assert_store_reads_fixture(root: &Path, report: &GenerateReport, scale: Scale) {
     let store = open_store(root, report.data_dir.clone());
-    let todos = TodoCommands::open(store.clone());
-    let boot = todos.boot().unwrap();
+    // 与应用一致，只注册导入恢复。额外的只读快照仅用于逐项核对旧夹具。
+    let mut hooks = BootHooks::new();
+    BackupCommands::register_boot_hooks(&mut hooks);
+    let boot = store.boot(hooks).unwrap();
     assert!(!boot.import_recovered);
-    let lists = todos.lists().unwrap();
+    let lists = if scale.lists == 0 {
+        Vec::new()
+    } else {
+        TodoCommands::open_legacy_snapshot(store.clone())
+            .lists()
+            .unwrap()
+    };
     let notes = NoteCommands::open(store.clone()).unwrap().list();
     let shelves = ShelfCommands::open(store.clone()).unwrap().list().unwrap();
 

@@ -94,3 +94,32 @@ fn legacy_string_timestamps_are_still_quarantined() {
 fn protocol_scale_fixture_loads_with_zero_quarantine() {
     assert_fixture_loads_cleanly("protocol", Scale::protocol());
 }
+
+#[test]
+fn fresh_install_without_todo_lists_does_not_generate_an_inbox() {
+    assert_fixture_loads_cleanly(
+        "fresh",
+        Scale {
+            todos: 0,
+            lists: 0,
+            notes: 12,
+            shelves: 4,
+            refs: 17,
+            shortcuts: 5,
+            ..Scale::protocol()
+        },
+    );
+}
+
+#[test]
+#[ignore = "新装全规模校验（无待办清单，其余与升级样本一致），按需运行"]
+fn fresh_install_protocol_scale_loads_with_zero_quarantine() {
+    assert_fixture_loads_cleanly(
+        "fresh-full",
+        Scale {
+            todos: 0,
+            lists: 0,
+            ..Scale::protocol()
+        },
+    );
+}

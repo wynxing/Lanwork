@@ -8,7 +8,9 @@
 cargo run -p lanwork-fixture -- --out <目录>
 ```
 
-默认规模是协议规模：10,000 条待办、1,000 篇正文恰好 2,048 字节的便签、20 个收纳分组共 1,000 条引用、5,000 个快捷方式。`--todos`、`--lists`、`--notes`、`--note-bytes`、`--shelves`、`--refs`、`--shortcuts` 可以改规模。协议没有规定清单个数，`--lists` 默认 20，这是夹具参数，不是存储布局。
+升级对照沿用默认规模：10,000 条待办、1,000 篇正文恰好 2,048 字节的便签、20 个收纳分组共 1,000 条引用、5,000 个快捷方式。`--todos`、`--lists`、`--notes`、`--note-bytes`、`--shelves`、`--refs`、`--shortcuts` 可以改规模。协议没有规定清单个数，`--lists` 默认 20，这是夹具参数，不是存储布局。
+
+新装样本用 `cargo run -p lanwork-fixture -- --out <另一空目录> --todos 0 --lists 0`，两项都要指定，避免生成空清单。其余负载与升级样本相同。不要复用旧目录，生成器不会清理旧文件。用 `cargo test -p lanwork-fixture --test core_compat -- --include-ignored` 核对两套完整样本的读取和隔离情况。运行新版时不加载待办服务，兼容测试另用只读快照核对旧清单。
 
 `--out` 必填。夹具不读 `LANWORK_DATA_DIR`。它拒绝写入 `%USERPROFILE%\Documents\Lanwork` 和 `%USERPROFILE%\Documents\MayDolist`。
 
@@ -143,11 +145,11 @@ $text = $text.Replace('| 外部拖放 | 拖出到资源管理器时只有复制�
 $text = $text.Replace('| Everything | 1.4 和 1.5 都能返回结果 | | |', '| Everything | 1.4 和 1.5 都能返回结果 | 未测 | |')
 $text = $text.Replace('| Everything | 能区分「未运行」和「未就绪」 | | |', '| Everything | 能区分「未运行」和「未就绪」 | 未测 | |')
 $text = $text.Replace('| Windows Search | 只按文件名查询，正文命中不返回 | | 结果 P95、查询带来的 Private Bytes 增量 |', '| Windows Search | 只按文件名查询，正文命中不返回 | 未测 | 结果 P95、查询带来的 Private Bytes 增量 |')
-$text = $text.Replace('| 通知 | 到期通知能显示，点击后打开面板并定位该条 | | 安装版和便携版分开记 |', '| 通知 | 到期通知能显示，点击后打开面板并定位该条 | 未测 | 安装版和便携版分开记 |')
+$text = $text.Replace('| 通知 | 扩展通知显示、安静时段抑制、结束时合并补发一次及点击行为 | | 安装版和便携版分开记 |', '| 通知 | 扩展通知显示、安静时段抑制、结束时合并补发一次及点击行为 | 未测 | 安装版和便携版分开记 |')
 $text = $text.Replace('| 热角 | 光标移动 5 分钟、静止 5 分钟 | | CPU 占用、每秒唤醒次数 |', '| 热角 | 光标移动 5 分钟、静止 5 分钟 | 未测 | CPU 占用、每秒唤醒次数 |')
 $text = $text.Replace('| 进程 Private Bytes 峰值 | ≤ 100 MiB | | | | | | 同时记录工作集 |', '| 进程 Private Bytes 峰值 | ≤ 100 MiB | 未测 | | | | | 同时记录工作集 |')
 $text = $text.Replace('| 热召回 | ≤ 100 ms | | | | | | |', '| 热召回 | ≤ 100 ms | 未测 | | | | | |')
-$text = $text.Replace('| 应用、待办、便签结果 | ≤ 50 ms | | | | | | |', '| 应用、待办、便签结果 | ≤ 50 ms | 未测 | | | | | |')
+$text = $text.Replace('| 应用、便签结果 | ≤ 50 ms | | | | | | |', '| 应用、便签结果 | ≤ 50 ms | 未测 | | | | | |')
 $text = $text.Replace('| Everything 就绪时的文件结果 | ≤ 150 ms | | | | | | |', '| Everything 就绪时的文件结果 | ≤ 150 ms | 未测 | | | | | |')
 $text = $text.Replace('| Windows Search 回退时的文件结果 | 只记录，不设目标 | | | | | | |', '| Windows Search 回退时的文件结果 | 只记录，不设目标 | 未测 | | | | | |')
 $text = $text.Replace('| 冷启动、首次索引 | 单独记录，不并入上面的 P95 | | | | | | |', '| 冷启动、首次索引 | 单独记录，不并入上面的 P95 | 未测 | | | | | |')
@@ -222,7 +224,7 @@ cargo run -p lanwork-sample -- latency --input measurements-out\raw.jsonl --out 
 ```
 
 - `hot_recall` 不带 `source`。
-- `result` 的 `source` 只能是 `local`、`everything`、`windows_search`。应用、待办和便签在架构里共用一个 P95，所以都写 `local`。
+- `result` 的 `source` 只能是 `local`、`everything`、`windows_search`。应用、便签在架构里共用一个 P95，所以都写 `local`。
 - `warmup: true` 的记录排除。
 - `superseded: true` 的记录不进样本，计入被取代数。同时标了预热时，算被取代，不算预热排除。
 - 没有 `end_ns` 且没有被取代，算未完成，不进样本。
