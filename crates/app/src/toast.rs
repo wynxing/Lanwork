@@ -6,6 +6,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use lanwork_core::storage::Store;
 use lanwork_core::todos::{DueReminder, toast_launch, toast_xml};
@@ -30,10 +32,14 @@ use crate::winutil::{pcwstr, wide};
 const ACTIVATOR_CLSID: GUID = GUID::from_u128(0xE8E9_EF84_55BA_4A0C_B4DC_9F9F_4A28_068D);
 const AUMID: &str = "Lanwork";
 
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static STA_INIT: Cell<bool> = const { Cell::new(false) };
     static COOKIE: Cell<u32> = const { Cell::new(0) };
+    static RESUMED: Cell<bool> = const { Cell::new(false) };
     static FACTORY: RefCell<Option<IUnknown>> = const { RefCell::new(None) };
+    static STORE: RefCell<Option<Store>> = const { RefCell::new(None) };
 }
 
 fn pending() -> &'static Mutex<Vec<String>> {
@@ -47,8 +53,32 @@ fn lock(mutex: &Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 通用通知初始化，独立于待办提醒调度。
+///
+/// 在 `panel::install` 之后调用一次：设置进程标识、便携版显示名，并在事件循环起来后
+/// 恢复安装版激活器、刷新启动期积压的运行时错误与待处理通知点击。
+pub(crate) fn install(store: Store, installed: bool) {
+    let first = !INSTALLED.swap(true, Ordering::AcqRel);
+    STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+    if first {
+        prepare(&store, installed);
+    }
+    flush_runtime_errors();
+    if first {
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if installed {
+                crate::platform::request_resume_activator();
+            }
+            flush_runtime_errors();
+            flush_pending();
+        });
+    } else {
+        flush_pending();
+    }
+}
+
 /// 进程标识。便携版另外只写 `DisplayName`。
-pub(crate) fn prepare(store: &Store, installed: bool) {
+fn prepare(store: &Store, installed: bool) {
     let name = wide(AUMID);
     // SAFETY: 名字以 0 结尾，调用之后不再使用这块缓冲。
     if let Err(err) = unsafe { SetCurrentProcessExplicitAppUserModelID(pcwstr(&name)) } {
@@ -148,34 +178,43 @@ pub(crate) fn register_activator() -> Result<(), String> {
 }
 
 pub(crate) fn resume_activator() {
-    if COOKIE.with(|cell| cell.get()) == 0 {
+    if COOKIE.with(|cell| cell.get()) == 0 || RESUMED.with(|cell| cell.get()) {
         return;
     }
-    // SAFETY: 与 register_activator 同一线程。没注册时上面已经返回。
-    if let Err(err) = unsafe { CoResumeClassObjects() } {
-        note_runtime_error(format!("通知激活没有恢复：{err}"));
+    // SAFETY: 与 register_activator 同一线程。没注册或已经恢复时上面已经返回。
+    match unsafe { CoResumeClassObjects() } {
+        Ok(()) => RESUMED.with(|cell| cell.set(true)),
+        Err(err) => note_runtime_error(format!("通知激活没有恢复：{err}")),
     }
 }
 
-pub(crate) fn take_runtime_error() -> Option<String> {
-    runtime_errors()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
+fn flush_runtime_errors() {
+    let batch = STORE.with(|slot| {
+        let borrow = slot.borrow();
+        let store = borrow.as_ref()?;
+        let errors: Vec<_> = lock(runtime_errors()).drain(..).collect();
+        Some((store.clone(), errors))
+    });
+    let Some((store, errors)) = batch else {
+        return;
+    };
+    for err in errors {
+        store.log_warn(&err);
+    }
 }
 
-fn runtime_errors() -> &'static Mutex<Option<String>> {
-    static ERRORS: Mutex<Option<String>> = Mutex::new(None);
+fn runtime_errors() -> &'static Mutex<Vec<String>> {
+    static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     &ERRORS
 }
 
 fn note_runtime_error(message: String) {
-    *runtime_errors()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+    lock(runtime_errors()).push(message);
+    let _ = slint::invoke_from_event_loop(flush_runtime_errors);
 }
 
 pub(crate) fn revoke_activator() {
+    RESUMED.with(|cell| cell.set(false));
     let cookie = COOKIE.with(|cell| cell.replace(0));
     if cookie != 0 {
         // SAFETY: cookie 是本线程 CoRegisterClassObject 的返回值。
@@ -190,18 +229,33 @@ pub(crate) fn revoke_activator() {
     }
 }
 
-pub(crate) fn flush_pending() {
-    let ids: Vec<_> = lock(pending()).drain(..).collect();
+fn drain_if_ready<T>(ready: bool, items: &mut Vec<T>) -> Vec<T> {
+    if !ready {
+        return Vec::new();
+    }
+    std::mem::take(items)
+}
+
+fn queue_activation(args: &str, pending: &mut Vec<String>) -> bool {
+    if toast_launch(args).is_none() {
+        return false;
+    }
+    pending.push(args.trim().to_owned());
+    true
+}
+
+fn flush_pending() {
+    let ready = INSTALLED.load(Ordering::Acquire);
+    let ids = drain_if_ready(ready, &mut lock(pending()));
     for id in ids {
         crate::panel::open_from_notification(&id);
     }
 }
 
 fn note_activation(args: &str) {
-    if toast_launch(args).is_none() {
+    if !queue_activation(args, &mut lock(pending())) {
         return;
     }
-    lock(pending()).push(args.trim().to_owned());
     let _ = slint::invoke_from_event_loop(flush_pending);
 }
 
@@ -258,4 +312,36 @@ fn pcwstr_string(value: &PCWSTR) -> String {
         return String::new();
     }
     unsafe { value.to_string() }.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_toast_xml_has_no_todo_launch_and_escapes_text() {
+        let single = text_toast_xml("通知 & 提醒", &["<内容> \"1\" '2'".to_owned()]);
+        assert!(!single.contains("launch="));
+        assert!(single.contains("<text>通知 &amp; 提醒</text>"));
+        assert!(single.contains("<text>&lt;内容&gt; &quot;1&quot; &apos;2&apos;</text>"));
+
+        let empty = text_toast_xml("标题", &[]);
+        assert!(!empty.contains("launch="));
+        assert!(empty.contains("<text>标题</text><text></text>"));
+    }
+
+    #[test]
+    fn pending_activations_wait_until_ready_and_drain_once() {
+        let mut queue = Vec::new();
+        assert!(!queue_activation("", &mut queue));
+        assert!(!queue_activation("   ", &mut queue));
+        assert!(queue_activation(" inbox ", &mut queue));
+        assert!(queue_activation(" item-1 ", &mut queue));
+
+        assert!(drain_if_ready(false, &mut queue).is_empty());
+        assert_eq!(queue, vec!["inbox", "item-1"]);
+
+        assert_eq!(drain_if_ready(true, &mut queue), vec!["inbox", "item-1"]);
+        assert!(drain_if_ready(true, &mut queue).is_empty());
+    }
 }

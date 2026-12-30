@@ -34,8 +34,7 @@ thread_local! {
     static TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn install(todos: TodoCommands, config: ConfigCommands, store: Store, installed: bool) {
-    crate::toast::prepare(&store, installed);
+pub(crate) fn install(todos: TodoCommands, config: ConfigCommands, store: Store) {
     STATE.with(|slot| {
         *slot.borrow_mut() = Some(State {
             todos,
@@ -44,12 +43,7 @@ pub(crate) fn install(todos: TodoCommands, config: ConfigCommands, store: Store,
             failed: BTreeSet::new(),
         });
     });
-    slint::Timer::single_shot(Duration::ZERO, move || {
-        if installed {
-            crate::platform::request_resume_activator();
-        }
-        on_external();
-    });
+    slint::Timer::single_shot(Duration::ZERO, on_external);
 }
 
 /// 待办或配置变了、系统从睡眠唤醒、或系统时间变了。
@@ -58,10 +52,6 @@ pub(crate) fn on_external() {
 }
 
 fn evaluate(clear_failed: bool) {
-    if let Some(err) = crate::toast::take_runtime_error() {
-        log_warn(&err);
-    }
-    crate::toast::flush_pending();
     let Some(clock) = local_clock() else {
         log_warn("读不到本地时间，到期提醒没有调度");
         return;
