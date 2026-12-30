@@ -73,7 +73,7 @@ pub use safe_import::{
     SafeImportConfirmOutcome, SafeImportError, SafeImportLine, SafeImportPreviewView,
     SafeImportResultView, SafeImportState, SafeImportView, is_stale_preview_error,
     rollback_display_path, safe_import_error_category, safe_import_preview_view,
-    safe_import_result_view, sanitize_backup_error_for_ui,
+    safe_import_result_view, sanitize_backup_error_for_ui, sanitize_post_import_error,
 };
 pub use settings_page::{
     HOT_CORNER_CHOICES, LEGACY_TODO_CHECKING, LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL,

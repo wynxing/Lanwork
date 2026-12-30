@@ -83,6 +83,8 @@ impl BackupCommands {
     /// 单次读取 `package` 并核对字节 SHA-256 与预览一致（校验后不再重读 ZIP）；
     /// 在写锁内核验数据目录与本地历史处理决策未变化且未损坏，否则在创建回滚包、
     /// `import.pending` 或改盘前直接拒绝并要求重新预览。
+    /// 若磁盘替换已完成但随后的 `reload_memories` 失败，返回
+    /// [`BackupError::ReloadAfterImport`] 并带回实际 `rollback_backup` 与报告。
     pub fn confirm_import_preserving_legacy_todos(
         &self,
         package: &Path,

@@ -302,7 +302,21 @@ fn settings_page_wires_only_preview_bound_safe_restore() {
     assert!(settings.contains("SafeImportState"));
     assert!(settings.contains("self.safe_import.borrow_mut().invalidate()"));
     assert!(settings.contains("catch_unwind"));
+    let catalog_pos = settings
+        .find("apps.reload_user_catalog()")
+        .expect("reload_user_catalog");
+    let before_catalog = &settings[catalog_pos.saturating_sub(200)..catalog_pos];
+    assert!(
+        before_catalog.contains("catch_unwind"),
+        "reload_user_catalog 必须包在 catch_unwind 内"
+    );
+    assert!(settings.contains("applied_after_write"));
+    assert!(settings.contains("sanitize_post_import_error"));
+    assert!(settings.contains("受保护导入已写入但内存重载失败"));
+    assert!(settings.contains("导入后应用运行时配置失败"));
+    assert!(settings.contains("导入后重载自定义应用失败"));
     assert!(settings.contains("settle_import_windows(false)"));
+    assert!(settings.contains("settle_import_windows(true)"));
     assert!(!settings.contains(".import(&path"));
     assert!(!settings.contains(".inspect(&path"));
     assert!(!settings.contains(".import_preserving_legacy_todos("));
@@ -555,5 +569,22 @@ fn safe_restore_shots() {
         let res = safe_import_result_view(&long_preview.legacy, &outcome, data_dir, None);
         apply_result(&ui, res);
         save_ppm("restore-result-longpath-narrow-dark", &ui, &window);
+    }
+
+    // 9. 浅色常规窗：写盘完成但内存重载失败（已导入，部分未生效 + 常规色回滚包 -1.zip + 警示色未生效）
+    {
+        let (ui, window) = open(false, 760.0, 560.0, 1.0);
+        let data = ui.global::<SettingsPageData>();
+        data.set_backups(ModelRc::new(VecModel::from(vec![SettingsBackup {
+            label: "手动 2026-12-30 08:00".into(),
+        }])));
+        let outcome = LegacySafeImportOutcome {
+            overview: preview.preview.overview.clone(),
+            rollback_backup: data_dir.join("backups").join("import-9000-1.zip"),
+            legacy: preview.legacy.clone(),
+        };
+        let res = safe_import_result_view(&preview.legacy, &outcome, data_dir, Some("加载失败"));
+        apply_result(&ui, res);
+        save_ppm("restore-result-reload-error-light", &ui, &window);
     }
 }

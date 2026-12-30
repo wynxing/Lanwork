@@ -50,6 +50,8 @@ pub struct SafeImportError {
     pub category: &'static str,
     pub stale_preview: bool,
     pub local_changed: bool,
+    /// 若磁盘替换已完成但内存重载失败，携带实际 `rollback_backup` 与恢复报告。
+    pub applied_after_write: Option<LegacySafeImportOutcome>,
 }
 
 impl SafeImportError {
@@ -60,11 +62,16 @@ impl SafeImportError {
             err,
             BackupError::Rejected(msg) if msg.contains("本地历史待办状态已变化")
         );
+        let applied_after_write = match err {
+            BackupError::ReloadAfterImport { outcome, .. } => Some((**outcome).clone()),
+            _ => None,
+        };
         Self {
             message: sanitize_backup_error_for_ui(err, data_dir),
             category: safe_import_error_category(err),
             stale_preview,
             local_changed,
+            applied_after_write,
         }
     }
 
@@ -75,6 +82,7 @@ impl SafeImportError {
             category,
             stale_preview: false,
             local_changed: false,
+            applied_after_write: None,
         }
     }
 }
@@ -265,37 +273,22 @@ impl SafeImportState {
             return SafeImportConfirmOutcome::Ignored;
         }
         match result {
-            Ok(outcome) => {
-                if expected_dir.as_path() != current_dir {
-                    self.clear_pending();
-                    self.set_error_result(
-                        "导入结果异常",
-                        "数据目录已变化，无法确认导入结果".to_owned(),
-                    );
-                    return SafeImportConfirmOutcome::Applied { invalid: true };
-                }
-                let Some(pending) = self.pending.take() else {
-                    self.clear_pending();
-                    self.set_error_result(
-                        "导入结果异常",
-                        "缺少预览确认凭据，无法确认导入结果".to_owned(),
-                    );
-                    return SafeImportConfirmOutcome::Applied { invalid: true };
-                };
-                let expected_report = &pending.confirmation.preview().legacy;
-                let view =
-                    safe_import_result_view(expected_report, &outcome, current_dir, post_error);
-                let invalid = outcome.legacy != *expected_report
-                    || rollback_display_path(&outcome.rollback_backup, current_dir).is_none();
-                self.preview_overview.clear();
-                self.preview_lines.clear();
-                self.status = view.short;
-                self.result = view.detail;
-                self.result_lines = view.lines;
-                self.result_error = view.is_error;
-                SafeImportConfirmOutcome::Applied { invalid }
-            }
+            Ok(outcome) => self.finish_applied(expected_dir, current_dir, outcome, post_error),
             Err(err) => {
+                if let Some(applied) = err.applied_after_write {
+                    let combined_post = match post_error {
+                        Some(extra) if !extra.trim().is_empty() => {
+                            format!("{}\n{}", err.message, extra.trim())
+                        }
+                        _ => err.message,
+                    };
+                    return self.finish_applied(
+                        expected_dir,
+                        current_dir,
+                        applied,
+                        Some(&combined_post),
+                    );
+                }
                 if err.stale_preview {
                     self.clear_pending();
                 }
@@ -306,6 +299,92 @@ impl SafeImportState {
                 }
             }
         }
+    }
+
+    fn finish_applied(
+        &mut self,
+        expected_dir: PathBuf,
+        current_dir: &Path,
+        outcome: LegacySafeImportOutcome,
+        post_error: Option<&str>,
+    ) -> SafeImportConfirmOutcome {
+        if expected_dir.as_path() != current_dir {
+            self.clear_pending();
+            let mut lines = vec![SafeImportLine {
+                text: "数据目录已变化，无法确认导入结果".to_owned(),
+                heading: false,
+                warning: true,
+            }];
+            if let Some(rel) = rollback_display_path(&outcome.rollback_backup, &expected_dir) {
+                lines.push(SafeImportLine {
+                    text: format!("回滚包：{rel}"),
+                    heading: false,
+                    warning: false,
+                });
+            }
+            if let Some(err) = post_error {
+                for part in clean_post_error_lines(err) {
+                    lines.push(SafeImportLine {
+                        text: format!("未生效：{part}"),
+                        heading: false,
+                        warning: true,
+                    });
+                }
+            }
+            self.status = "导入结果异常".to_owned();
+            self.result = lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.result_lines = lines;
+            self.result_error = true;
+            return SafeImportConfirmOutcome::Applied { invalid: true };
+        }
+        let Some(pending) = self.pending.take() else {
+            self.clear_pending();
+            let mut lines = vec![SafeImportLine {
+                text: "缺少预览确认凭据，无法确认导入结果".to_owned(),
+                heading: false,
+                warning: true,
+            }];
+            if let Some(rel) = rollback_display_path(&outcome.rollback_backup, current_dir) {
+                lines.push(SafeImportLine {
+                    text: format!("回滚包：{rel}"),
+                    heading: false,
+                    warning: false,
+                });
+            }
+            if let Some(err) = post_error {
+                for part in clean_post_error_lines(err) {
+                    lines.push(SafeImportLine {
+                        text: format!("未生效：{part}"),
+                        heading: false,
+                        warning: true,
+                    });
+                }
+            }
+            self.status = "导入结果异常".to_owned();
+            self.result = lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.result_lines = lines;
+            self.result_error = true;
+            return SafeImportConfirmOutcome::Applied { invalid: true };
+        };
+        let expected_report = &pending.confirmation.preview().legacy;
+        let view = safe_import_result_view(expected_report, &outcome, current_dir, post_error);
+        let invalid = outcome.legacy != *expected_report
+            || rollback_display_path(&outcome.rollback_backup, current_dir).is_none();
+        self.preview_overview.clear();
+        self.preview_lines.clear();
+        self.status = view.short;
+        self.result = view.detail;
+        self.result_lines = view.lines;
+        self.result_error = view.is_error;
+        SafeImportConfirmOutcome::Applied { invalid }
     }
 
     /// 取消当前待确认预览，零写入。
@@ -521,9 +600,7 @@ pub fn safe_import_result_view(
     let rollback_rel = rollback_display_path(&outcome.rollback_backup, data_dir);
     let invalid_rollback = rollback_rel.is_none();
     let report_mismatch = report != expected;
-    let cleaned_post = post_error
-        .map(|s| clip_clean(s.trim(), MAX_TEXT_CHARS))
-        .filter(|s| !s.is_empty());
+    let post_lines = post_error.map(clean_post_error_lines).unwrap_or_default();
 
     let mut lines = Vec::new();
     let push_line = |lines: &mut Vec<SafeImportLine>, text: String, warning: bool| {
@@ -660,7 +737,7 @@ pub fn safe_import_result_view(
     if report_mismatch {
         push_line(&mut lines, "恢复结果与预览不一致".to_owned(), true);
     }
-    if let Some(err) = &cleaned_post {
+    for err in &post_lines {
         push_line(&mut lines, format!("未生效：{err}"), true);
     }
 
@@ -673,7 +750,7 @@ pub fn safe_import_result_view(
 
     let (short, is_error) = if invalid_rollback || report_mismatch {
         ("导入结果异常", true)
-    } else if cleaned_post.is_some() {
+    } else if !post_lines.is_empty() {
         ("已导入，部分未生效", true)
     } else if has_incomplete {
         ("已导入（不完整）", true)
@@ -750,6 +827,7 @@ pub fn safe_import_error_category(err: &BackupError) -> &'static str {
         BackupError::Entry { .. } => "包内条目异常",
         BackupError::Io { .. } => "读写失败",
         BackupError::Storage(_) => "存储错误",
+        BackupError::ReloadAfterImport { .. } => "导入后重载失败",
     }
 }
 
@@ -766,7 +844,46 @@ pub fn sanitize_backup_error_for_ui(err: &BackupError, data_dir: &Path) -> Strin
             None => strip_control(action),
         },
         BackupError::Storage(storage_err) => sanitize_storage_error(storage_err, data_dir),
+        BackupError::ReloadAfterImport { source, .. } => sanitize_storage_error(source, data_dir),
     }
+}
+
+/// 脱敏导入后运行时刷新或目录重载错误，移除可能嵌入的绝对路径与控制字符。
+#[must_use]
+pub fn sanitize_post_import_error(raw: &str, data_dir: &Path) -> String {
+    let cleaned = strip_control(raw.trim());
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if let Some((prefix, tail)) = cleaned.rsplit_once('：')
+        && looks_like_abs_path(tail.trim())
+    {
+        return match rollback_display_path(Path::new(tail.trim()), data_dir) {
+            Some(rel) => clip_clean(&format!("{}：{rel}", prefix.trim()), MAX_TEXT_CHARS),
+            None => clip_clean(prefix.trim(), MAX_TEXT_CHARS),
+        };
+    }
+    if looks_like_abs_path(&cleaned) {
+        return rollback_display_path(Path::new(&cleaned), data_dir)
+            .unwrap_or_else(|| "执行失败".to_owned());
+    }
+    clip_clean(&cleaned, MAX_TEXT_CHARS)
+}
+
+fn clean_post_error_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|s| clip_clean(s.trim(), MAX_TEXT_CHARS))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn looks_like_abs_path(raw: &str) -> bool {
+    let norm = normalize_slashes(raw);
+    if norm.starts_with('/') || norm.starts_with("//") {
+        return true;
+    }
+    let bytes = norm.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
 }
 
 fn sanitize_storage_error(err: &storage::Error, data_dir: &Path) -> String {
@@ -1331,5 +1448,102 @@ mod tests {
         assert!(state.is_confirming());
         state.invalidate();
         assert!(!state.is_confirming());
+    }
+
+    #[test]
+    fn reload_after_import_clears_confirmation_and_keeps_rollback_and_errors() {
+        let temp = TempDir::new();
+        let dir_a = temp.0.join("data-a");
+        let store = Store::open(StorePaths {
+            data_dir: dir_a.clone(),
+            cache_dir: temp.0.join("cache"),
+            user_profile: temp.0.join("profile"),
+            local_app_data: temp.0.join("local"),
+        })
+        .unwrap();
+        let backup = BackupCommands::open(store);
+        let pkg = temp.0.join("pkg.zip");
+        backup.export(&pkg, 1000).unwrap();
+        let confirmation = backup.prepare_import_preserving_legacy_todos(&pkg).unwrap();
+
+        let mut state = SafeImportState::default();
+        let s = state.begin_prepare();
+        assert!(state.finish_prepare(s, dir_a.clone(), &dir_a, pkg, Ok(confirmation.clone())));
+        let (cseq, _, cdir, _) = state.begin_confirm().unwrap();
+        let reload_err = BackupError::ReloadAfterImport {
+            outcome: Box::new(LegacySafeImportOutcome {
+                overview: confirmation.preview().preview.overview.clone(),
+                rollback_backup: dir_a.join("backups").join("import-9000-1.zip"),
+                legacy: confirmation.preview().legacy.clone(),
+            }),
+            source: storage::Error::Startup(StartupError::Load {
+                message: format!("坏路径：{}", dir_a.join("secret.json").display()),
+            }),
+        };
+        assert_eq!(safe_import_error_category(&reload_err), "导入后重载失败");
+        let ui_err = SafeImportError::from_backup_error(&reload_err, &dir_a);
+        assert!(ui_err.applied_after_write.is_some());
+        assert_eq!(ui_err.message, "加载失败");
+        assert!(!ui_err.message.contains("secret.json"));
+
+        assert_eq!(
+            state.finish_confirm(cseq, cdir, &dir_a, Err(ui_err), None),
+            SafeImportConfirmOutcome::Applied { invalid: false }
+        );
+        assert!(!state.is_confirming(), "已写盘后必须清除待确认凭据");
+        assert!(state.begin_confirm().is_none());
+        let view = state.view();
+        assert_eq!(view.status, "已导入，部分未生效");
+        assert!(view.result_error);
+        assert!(
+            view.result_lines
+                .iter()
+                .any(|l| !l.warning && l.text == "回滚包：backups/import-9000-1.zip")
+        );
+        assert!(
+            view.result_lines
+                .iter()
+                .any(|l| l.warning && l.text == "未生效：加载失败")
+        );
+
+        let sanitized = sanitize_post_import_error(
+            &format!("无法读取：{}", dir_a.join("user-apps.json").display()),
+            &dir_a,
+        );
+        assert_eq!(sanitized, "无法读取：user-apps.json");
+        assert!(!sanitized.contains(&temp.0.display().to_string()));
+        assert_eq!(
+            sanitize_post_import_error(
+                r"写入失败：C:\Users\secret\cfg.json",
+                Path::new(r"C:\Users\secret")
+            ),
+            "写入失败：cfg.json"
+        );
+
+        // 多项未生效错误分别分行展示。
+        let ok = LegacySafeImportOutcome {
+            overview: base_overview(),
+            rollback_backup: dir_a.join("backups").join("import-9001.zip"),
+            legacy: base_report(LegacyTodoRestoreDisposition::NoneInEither),
+        };
+        let multi = safe_import_result_view(
+            &ok.legacy,
+            &ok,
+            &dir_a,
+            Some("热键服务没有应答\n自定义应用重载失败"),
+        );
+        assert_eq!(multi.short, "已导入，部分未生效");
+        assert!(
+            multi
+                .lines
+                .iter()
+                .any(|l| l.warning && l.text == "未生效：热键服务没有应答")
+        );
+        assert!(
+            multi
+                .lines
+                .iter()
+                .any(|l| l.warning && l.text == "未生效：自定义应用重载失败")
+        );
     }
 }

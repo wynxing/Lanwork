@@ -29,8 +29,8 @@ use lanwork_core::panel::{
     SafeImportConfirmOutcome, SafeImportError, SafeImportState, change_hot_corner,
     change_launch_at_startup, change_quiet_hours, change_snooze_days, change_theme,
     change_web_search_engine, hot_corner_at, hot_corner_titles, parse_snooze_days,
-    rollback_display_path, settings_rows, startup_error_text, theme_at, theme_titles,
-    web_engine_at, web_engine_titles,
+    rollback_display_path, sanitize_post_import_error, settings_rows, startup_error_text, theme_at,
+    theme_titles, web_engine_at, web_engine_titles,
 };
 use lanwork_core::shell::{EndReason, HotkeyRecording, HotkeyRole, Recorded};
 use lanwork_core::storage::{ENV_DATA_DIR, Store};
@@ -841,8 +841,13 @@ impl SettingsPage {
                 }))
                 .unwrap_or_else(|_| Err(SafeImportError::internal("执行导入时发生异常", "异常")));
                 let catalog_error = if outcome.is_ok() {
-                    apps.as_ref()
-                        .and_then(|apps| apps.reload_user_catalog().err())
+                    apps.as_ref().and_then(|apps| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            apps.reload_user_catalog()
+                        }))
+                        .unwrap_or_else(|_| Err("重载自定义应用时发生异常".to_owned()))
+                        .err()
+                    })
                 } else {
                     None
                 };
@@ -878,33 +883,47 @@ impl SettingsPage {
     ) {
         self.busy.set(false);
         let current_dir = self.store.data_dir();
-        let post_error = match &result {
-            Ok(outcome) => {
-                let valid = self.safe_import.borrow().outcome_is_valid_for(
-                    seq,
-                    &expected_dir,
-                    &current_dir,
-                    outcome,
-                );
-                if !valid {
-                    None
-                } else {
-                    let applied = self.apply_imported_runtime();
-                    match (applied, catalog_error) {
-                        (Ok(()), Some(message)) => Some(message),
-                        (Err(message), Some(_)) => Some(message),
-                        (Err(message), None) => Some(message),
-                        (Ok(()), None) => None,
-                    }
+        let reload_failed = result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.applied_after_write.is_some());
+        let mut post_errors = Vec::new();
+        if let Ok(outcome) = &result {
+            let valid = self.safe_import.borrow().outcome_is_valid_for(
+                seq,
+                &expected_dir,
+                &current_dir,
+                outcome,
+            );
+            if valid {
+                if let Err(message) = self.apply_imported_runtime() {
+                    self.store.log_warn("设置页：导入后应用运行时配置失败");
+                    post_errors.push(sanitize_post_import_error(&message, &current_dir));
+                }
+                if let Some(catalog) = catalog_error {
+                    self.store.log_warn("设置页：导入后重载自定义应用失败");
+                    post_errors.push(sanitize_post_import_error(&catalog, &current_dir));
                 }
             }
-            Err(_) => None,
+        }
+        let post_error = if post_errors.is_empty() {
+            None
+        } else {
+            Some(post_errors.join("\n"))
         };
         let category = result.as_ref().err().map(|err| err.category);
         let rollback_label = result
             .as_ref()
             .ok()
-            .and_then(|outcome| rollback_display_path(&outcome.rollback_backup, &current_dir));
+            .map(|outcome| &outcome.rollback_backup)
+            .or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|err| err.applied_after_write.as_ref())
+                    .map(|outcome| &outcome.rollback_backup)
+            })
+            .and_then(|path| rollback_display_path(path, &current_dir));
         let outcome = self.safe_import.borrow_mut().finish_confirm(
             seq,
             expected_dir,
@@ -936,6 +955,15 @@ impl SettingsPage {
                 self.settle_import_windows(true);
                 if invalid {
                     self.store.log_warn("设置页：受保护导入结果异常");
+                } else if reload_failed {
+                    if let Some(rel) = rollback_label {
+                        self.store.log_warn(&format!(
+                            "设置页：受保护导入已写入但内存重载失败（回滚包：{rel}）"
+                        ));
+                    } else {
+                        self.store
+                            .log_warn("设置页：受保护导入已写入但内存重载失败");
+                    }
                 } else if post_error.is_some() {
                     self.store.log_warn("设置页：受保护导入完成但部分未生效");
                 } else if let Some(rel) = rollback_label {
@@ -944,7 +972,7 @@ impl SettingsPage {
                 } else {
                     self.store.log_info("设置页：受保护导入完成");
                 }
-                if !invalid {
+                if !invalid || reload_failed {
                     self.invalidate_legacy_state(ui);
                 }
                 ui.set_error(self.hotkey_error().unwrap_or_default().into());
