@@ -1,10 +1,9 @@
 // 收纳分组悬浮窗。拖动条、关闭、来源行和贴边把手在共用的 FloatChrome 里。
-// 没有钉住按钮，窗口始终在最上层。来源行下面仍是「关联待办」，再下面是条目。
+// 没有钉住按钮，窗口始终在最上层。来源行下面直接是条目。
 // 条目列表和面板的收纳页是同一个组件。
 
-import { ListView } from "std-widgets.slint";
 import { FloatChrome } from "float_shell.slint";
-import { Btn, Check, Ink } from "widgets.slint";
+import { Btn, Ink } from "widgets.slint";
 import { RefsList, ShelvesPageData } from "shelvespage.slint";
 
 export component ShelfFloat inherits Window {
@@ -42,18 +41,11 @@ export component ShelfFloat inherits Window {
     callback flip-page(int);
 
     property <Ink> c: chrome.c;
-    property <int> link-rows: min(ShelvesPageData.links.length, 4);
-    // 收起时只有标题行；展开后是 1 到 4 行列表，没有关联时一行说明。
-    property <length> links-height: ShelvesPageData.links-open ? 28px + max(link-rows, 1) * 30px : 28px;
     // 选中条目时底部多一行：完整路径和「移除引用」。
     property <length> action-height: ShelvesPageData.selected-ref >= 0 ? 34px : 0px;
     property <length> error-height: root.error != "" ? 24px : 0px;
 
     // 布局检查用：各块的屏幕位置。父元素高度一变，没写 y 的子元素会跟着居中，所以每个都写了 y。
-    out property <length> links-head-y: links-head-box.absolute-position.y;
-    out property <length> links-head-height: links-head-box.height;
-    out property <length> links-body-y: links-body.absolute-position.y;
-    out property <length> links-body-height: links-body.height;
     out property <length> refs-area-y: refs-area.absolute-position.y;
     out property <length> refs-area-height: refs-area.height;
     out property <length> action-y: action-bar.absolute-position.y;
@@ -100,129 +92,12 @@ export component ShelfFloat inherits Window {
             root.strip-clicked();
         }
 
-        Rectangle {
+        refs-area := Rectangle {
             x: 10px;
             y: 0px;
             width: parent.width - 20px;
-            height: links-height;
-            clip: true;
-
-            links-head-box := Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: 28px;
-                border-radius: 6px;
-                background: links-head.has-hover ? root.c.hover : transparent;
-
-                links-head := TouchArea {
-                    clicked => {
-                        ShelvesPageData.links-open = !ShelvesPageData.links-open;
-                        float-scope.focus();
-                    }
-                }
-
-                Path {
-                    x: 6px;
-                    y: 9px;
-                    width: 10px;
-                    height: 10px;
-                    viewbox-width: 10;
-                    viewbox-height: 10;
-                    fill: transparent;
-                    stroke: root.c.secondary;
-                    stroke-width: 1.4px;
-                    commands: ShelvesPageData.links-open ? "M1 3l4 4 4-4" : "M3 1l4 4-4 4";
-                }
-
-                Text {
-                    x: 24px;
-                    y: 0px;
-                    width: parent.width - 24px - 6px;
-                    height: 28px;
-                    text: ShelvesPageData.links.length > 0 ? "关联待办（" + ShelvesPageData.links.length + "）" : "关联待办";
-                    color: root.c.secondary;
-                    font-size: 13px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            links-body := Rectangle {
-                x: 0px;
-                y: 28px;
-                width: parent.width;
-                height: ShelvesPageData.links-open ? max(link-rows, 1) * 30px : 0px;
-                clip: true;
-
-                if ShelvesPageData.links.length == 0: Text {
-                    x: 24px;
-                    y: 0px;
-                    width: parent.width - 24px;
-                    height: 30px;
-                    text: "没有关联待办";
-                    color: root.c.tertiary;
-                    font-size: 13px;
-                    vertical-alignment: center;
-                }
-
-                if ShelvesPageData.links.length > 0: ListView {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-
-                    for link[index] in ShelvesPageData.links: Rectangle {
-                        height: 30px;
-
-                        HorizontalLayout {
-                            padding-left: 4px;
-                            spacing: 4px;
-
-                            Check {
-                                c: root.c;
-                                checked: link.completed;
-                                enabled: link.found && !link.completed && !link.in-trash;
-                                toggled => {
-                                    ShelvesPageData.complete-todo(index);
-                                }
-                            }
-
-                            Rectangle {
-                                horizontal-stretch: 1;
-
-                                TouchArea {
-                                    enabled: link.found;
-                                    mouse-cursor: link.found ? MouseCursor.pointer : MouseCursor.default;
-                                    clicked => {
-                                        ShelvesPageData.open-todo(index);
-                                    }
-                                }
-
-                                Text {
-                                    x: 0px;
-                                    y: 0px;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    text: link.found ? link.title : "找不到这条待办";
-                                    color: !link.found || link.completed || link.in-trash ? root.c.tertiary : root.c.ink;
-                                    font-size: 13px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        refs-area := Rectangle {
-            x: 10px;
-            y: links-height;
-            width: parent.width - 20px;
             // `@children` 的 parent.height 是整窗。y 已经相对内容槽，高度按窗口减去拖动条和来源行。
-            height: root.height - 28px - 20px - links-height - 8px - error-height - action-height;
+            height: root.height - 28px - 20px - 8px - error-height - action-height;
 
             if ShelvesPageData.refs.length == 0: Text {
                 x: 4px;

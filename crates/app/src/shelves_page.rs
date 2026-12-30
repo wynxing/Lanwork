@@ -15,27 +15,25 @@ use lanwork_core::dispatch::{IconCache, RgbaImage};
 use lanwork_core::notes::NoteCommands;
 use lanwork_core::panel::{
     GroupPick, GroupRow, GroupSelect, ItemMods, ItemSelect, ListViewport, NoteRefStatus,
-    PanelTarget, ShelfItemId, ShelfLine, TodoChoice, clear_group_checks, clear_items, click_item,
-    context_item, drag_items, enter_group_select, first_group_for_todo, group_mods,
-    group_row_height, group_rows, group_select_after_delete, hit_row, is_double_click, item_mods,
-    left_window, linked_todo_ids, linked_todos, outside_window, pick_group_row, pick_selection,
-    release_moves, reordered_group_ids, retain_group_select, retain_items, select_all_groups,
-    select_all_items, shelf_lines_with_notes, todo_choices,
+    PanelTarget, ShelfItemId, ShelfLine, clear_group_checks, clear_items, click_item, context_item,
+    drag_items, enter_group_select, first_group_for_todo, group_mods, group_row_height, group_rows,
+    group_select_after_delete, hit_row, is_double_click, item_mods, left_window, linked_todo_ids,
+    outside_window, pick_group_row, pick_selection, release_moves, reordered_group_ids,
+    retain_group_select, retain_items, select_all_groups, select_all_items, shelf_lines_with_notes,
 };
 use lanwork_core::shelves::{IncomingRef, IncomingWeb, Shelf, ShelfCommands};
 use lanwork_core::storage::Store;
-use lanwork_core::todos::{TodoCommands, TodoList};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::panel::with_shelves;
 use crate::shelf_dnd::{DragOutcome, IncomingDrop};
 use crate::shelf_refs::{
-    InlineDrag, Moved, ProbeResult, RefsView, drag_error, drag_now, joined_titles, parent_folder,
-    prepare_drop, push_links, release_grab, schedule_drag, skipped_message, spawn_launch,
-    spawn_open_url, spawn_probe, to_i32,
+    InlineDrag, Moved, ProbeResult, RefsView, drag_error, drag_now, parent_folder, prepare_drop,
+    release_grab, schedule_drag, skipped_message, spawn_launch, spawn_open_url, spawn_probe,
+    to_i32,
 };
 use crate::web_icons::{self, WebIcons};
-use crate::{Panel, ShelfGroupRow, ShelfMenuRow, ShelfTodoRow, ShelvesPageData};
+use crate::{Panel, ShelfGroupRow, ShelfMenuRow, ShelvesPageData};
 
 #[derive(Clone)]
 enum MenuAction {
@@ -71,19 +69,15 @@ fn drop_target() -> Option<String> {
 pub(crate) struct ShelvesPage {
     shelves: Option<ShelfCommands>,
     notes: Option<NoteCommands>,
-    todos: TodoCommands,
     icon_cache: Arc<Mutex<IconCache>>,
     web_icons: Arc<WebIcons>,
     store: Store,
     groups_model: Rc<VecModel<ShelfGroupRow>>,
-    choices_model: Rc<VecModel<ShelfTodoRow>>,
     view: RefsView,
     list: Vec<Shelf>,
-    lists: Vec<TodoList>,
     rows: Vec<GroupRow>,
     selected: Option<String>,
     shown_group: Option<String>,
-    choices: Vec<TodoChoice>,
     dragging: bool,
     items: ItemSelect,
     groups_sel: GroupSelect,
@@ -101,26 +95,21 @@ impl ShelvesPage {
         ui: &Panel,
         shelves: Option<ShelfCommands>,
         notes: Option<NoteCommands>,
-        todos: TodoCommands,
         icon_cache: Arc<Mutex<IconCache>>,
         store: Store,
     ) -> Self {
         let page = Self {
             shelves,
             notes,
-            todos,
             icon_cache,
             web_icons: web_icons::shared(),
             store,
             groups_model: Rc::default(),
-            choices_model: Rc::default(),
             view: RefsView::new(),
             list: Vec::new(),
-            lists: Vec::new(),
             rows: Vec::new(),
             selected: None,
             shown_group: None,
-            choices: Vec::new(),
             dragging: false,
             items: ItemSelect::default(),
             groups_sel: GroupSelect::default(),
@@ -135,7 +124,6 @@ impl ShelvesPage {
         let data = ui.global::<ShelvesPageData>();
         data.set_groups(ModelRc::from(Rc::clone(&page.groups_model)));
         data.set_refs(ModelRc::from(page.view.model()));
-        data.set_choices(ModelRc::from(Rc::clone(&page.choices_model)));
         data.set_menu_rows(ModelRc::from(Rc::clone(&page.menu_model)));
         data.set_selected_group(-1);
         data.set_selected_ref(-1);
@@ -186,7 +174,7 @@ impl ShelvesPage {
         ui.set_error(message.into());
     }
 
-    /// 从服务重读分组和待办，保持选中的分组，然后推给界面。
+    /// 从服务重读分组，保持选中的分组，然后推给界面。
     pub(crate) fn reload(&mut self, ui: &Panel) {
         let Some(shelves) = self.shelves.clone() else {
             ui.set_error("收纳服务没有打开".into());
@@ -197,14 +185,6 @@ impl ShelvesPage {
             Err(err) => {
                 self.fail(ui, &err.to_string());
                 return;
-            }
-        }
-        match self.todos.lists() {
-            Ok(lists) => self.lists = lists,
-            Err(err) => {
-                self.store
-                    .log_warn(&format!("收纳页读不到待办，分组不显示待办标题：{err}"));
-                self.lists = Vec::new();
             }
         }
         self.selected = pick_selection(&self.list, self.selected.as_deref());
@@ -235,14 +215,13 @@ impl ShelvesPage {
         if self.groups_sel.ids != before_groups {
             self.confirm_groups = false;
         }
-        self.rows = group_rows(&self.list, &self.lists);
+        self.rows = group_rows(&self.list, &[]);
         self.groups_model.set_vec(
             self.rows
                 .iter()
                 .map(|row| ShelfGroupRow {
                     name: row.name.as_str().into(),
                     count: to_i32(row.count),
-                    todo: joined_titles(&row.todo_titles).into(),
                     checked: self.groups_sel.ids.iter().any(|id| id == &row.id),
                 })
                 .collect::<Vec<_>>(),
@@ -258,7 +237,6 @@ impl ShelvesPage {
             self.last_plain = None;
             self.view.clear();
             data.set_confirm_delete(false);
-            data.set_picker_open(false);
             data.set_group_version(data.get_group_version().wrapping_add(1));
         }
         let shelf = self.selected_shelf();
@@ -268,8 +246,6 @@ impl ShelvesPage {
                 .unwrap_or_default()
                 .into(),
         );
-        let links = shelf.map_or_else(Vec::new, |shelf| linked_todos(&shelf.todo_ids, &self.lists));
-        push_links(&links, &data);
         let (can_up, can_down) = match &self.selected {
             Some(id) => (
                 reordered_group_ids(&self.list, id, true).is_some(),
@@ -613,82 +589,6 @@ impl ShelvesPage {
         }
     }
 
-    fn open_picker(&mut self, ui: &Panel) {
-        match self.todos.lists() {
-            Ok(lists) => self.lists = lists,
-            Err(err) => {
-                self.fail(ui, &err.to_string());
-                return;
-            }
-        }
-        ui.set_error(SharedString::new());
-        self.choices = todo_choices(&self.lists, "");
-        self.push_choices();
-        let data = ui.global::<ShelvesPageData>();
-        data.set_picker_reset(data.get_picker_reset().wrapping_add(1));
-        data.set_picker_open(true);
-    }
-
-    fn push_choices(&self) {
-        self.choices_model.set_vec(
-            self.choices
-                .iter()
-                .map(|choice| ShelfTodoRow {
-                    title: choice.title.as_str().into(),
-                    list: choice.list_name.as_str().into(),
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
-
-    fn filter_todos(&mut self, keyword: &str) {
-        self.choices = todo_choices(&self.lists, keyword);
-        self.push_choices();
-    }
-
-    fn pick_todo(&mut self, ui: &Panel, index: i32) {
-        let data = ui.global::<ShelvesPageData>();
-        data.set_picker_open(false);
-        let todo_id = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.choices.get(index))
-            .map(|choice| choice.id.clone());
-        let (Some(shelves), Some(id), Some(todo_id)) =
-            (self.shelves.clone(), self.selected.clone(), todo_id)
-        else {
-            return;
-        };
-        match shelves.link_todo(&id, &todo_id) {
-            Ok(_) => {
-                ui.set_error(SharedString::new());
-                self.reload(ui);
-            }
-            Err(err) => self.fail(ui, &err.to_string()),
-        }
-    }
-
-    /// 解除选中分组对第 `index` 条关联待办的关联，其余不动。
-    fn unlink_todo(&mut self, ui: &Panel, index: i32) {
-        let todo_id = self.selected_shelf().and_then(|shelf| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|index| shelf.todo_ids.get(index))
-                .cloned()
-        });
-        let (Some(shelves), Some(id), Some(todo_id)) =
-            (self.shelves.clone(), self.selected.clone(), todo_id)
-        else {
-            return;
-        };
-        match shelves.unlink_todo(&id, &todo_id) {
-            Ok(_) => {
-                ui.set_error(SharedString::new());
-                self.reload(ui);
-            }
-            Err(err) => self.fail(ui, &err.to_string()),
-        }
-    }
-
     /// 放下的路径加入放下那一刻选中的分组 `target`；那时没有分组就传空，由服务先建名为「收纳」的分组。
     /// 后台探测期间用户换了分组，也不改变这次的目标，选中项也不被拉回去。
     fn add_dropped(
@@ -800,11 +700,7 @@ impl ShelvesPage {
             return;
         }
         let data = ui.global::<ShelvesPageData>();
-        let heights: Vec<f32> = self
-            .rows
-            .iter()
-            .map(|row| group_row_height(!row.todo_titles.is_empty()))
-            .collect();
+        let heights: Vec<f32> = self.rows.iter().map(|_| group_row_height(false)).collect();
         let hit = hit_row(
             ListViewport {
                 x: data.get_groups_x(),
@@ -1335,16 +1231,6 @@ fn wire(ui: &Panel) {
     data.on_open_ref(|| with_shelves(ShelvesPage::open_ref));
     data.on_open_ref_folder(|| with_shelves(ShelvesPage::open_ref_folder));
     data.on_remove_ref(|| with_shelves(ShelvesPage::remove_ref));
-    data.on_open_picker(|| with_shelves(ShelvesPage::open_picker));
-    data.on_close_picker(|| {
-        with_shelves(|_, ui| ui.global::<ShelvesPageData>().set_picker_open(false));
-    });
-    data.on_filter_todos(|text| {
-        let text = text.to_string();
-        with_shelves(move |page, _| page.filter_todos(&text));
-    });
-    data.on_pick_todo(|index| with_shelves(move |page, ui| page.pick_todo(ui, index)));
-    data.on_unlink_todo(|index| with_shelves(move |page, ui| page.unlink_todo(ui, index)));
     data.on_ref_press(|index, x, y| with_shelves(move |page, _| page.ref_press(index, x, y)));
     data.on_ref_move(|_, x, y| {
         let inline = InlineDrag::new();

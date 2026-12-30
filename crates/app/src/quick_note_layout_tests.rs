@@ -200,7 +200,6 @@ fn shelf_note_ref_open_folder_button_is_disabled_and_ignores_clicks() {
     data.set_groups(ModelRc::new(VecModel::from(vec![ShelfGroupRow {
         name: "资料".into(),
         count: 1,
-        todo: SharedString::default(),
         checked: false,
     }])));
     data.set_selected_group(0);
@@ -468,7 +467,6 @@ fn quick_note_shots() {
     data.set_groups(ModelRc::new(VecModel::from(vec![ShelfGroupRow {
         name: "Lanwork #212".into(),
         count: 3,
-        todo: SharedString::default(),
         checked: false,
     }])));
     data.set_selected_group(0);

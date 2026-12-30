@@ -201,7 +201,6 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
         shelf_float::install(
             shelves.clone(),
             notes.clone(),
-            todos.clone(),
             Arc::clone(&icons),
             store.clone(),
         );
@@ -409,7 +408,6 @@ fn watch_changes(tray: &Tray, todos: &TodoCommands, store: &Store) {
                 refresh_badge(&tray, &todos, &store);
                 crate::remind::on_external();
                 panel::on_todos_changed();
-                shelf_float::on_todos_changed();
                 todo_float::on_todos_changed();
                 float_shell::on_todos_changed();
             });

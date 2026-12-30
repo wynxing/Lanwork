@@ -150,7 +150,7 @@ pub(crate) fn install(
     let log = store.clone();
     let controller = Controller {
         notes: NotesPage::new(&ui, notes.clone(), store.clone()),
-        shelves: ShelvesPage::new(&ui, shelves, notes, todos.clone(), icons, store.clone()),
+        shelves: ShelvesPage::new(&ui, shelves, notes, icons, store.clone()),
         apps: AppsPage::new(&ui, store.clone()),
         settings: SettingsPage::new(&ui, settings, store.clone(), external.clone()),
         external,
@@ -303,9 +303,6 @@ pub(crate) fn on_todos_changed() {
     with_panel(|panel| {
         if panel.visible {
             panel.reload();
-            if panel.tab == PanelTab::Shelves {
-                panel.shelves.reload(&panel.ui);
-            }
         }
     });
 }
