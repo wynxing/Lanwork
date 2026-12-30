@@ -178,7 +178,6 @@ pub(crate) fn install(
         focused: false,
         dark: false,
         hwnd_ready: false,
-        from_notification: false,
         quit_notice: false,
         drafts: FieldDrafts::default(),
         composing: false,
@@ -214,23 +213,9 @@ pub(crate) fn show(tab: Option<PanelTab>) {
     with_panel(move |panel| panel.show(tab));
 }
 
-/// 打开面板并定位到目标。搜索结果和到期通知都走这里。
+/// 打开面板并定位到目标。用于打开搜索结果。
 pub(crate) fn open_target(target: PanelTarget) {
     with_panel(move |panel| panel.open_target(&target));
-}
-
-/// 安装版到期通知的点击。单条定位到该待办；合并补发打开收件箱且不选中。
-///
-/// 找不到该条时面板上显示「找不到待办」。没拿到前台也不收起，否则错误和定位都看不见。便携版不走这里。
-pub(crate) fn open_from_notification(launch: &str) {
-    let launch = launch.to_owned();
-    with_panel(
-        move |panel| match lanwork_core::todos::toast_launch(&launch) {
-            Some(lanwork_core::todos::ToastLaunch::Item(id)) => panel.open_notification(&id),
-            Some(lanwork_core::todos::ToastLaunch::Inbox) => panel.open_notification_inbox(),
-            None => {}
-        },
-    );
 }
 
 /// 面板外的动作失败时，把原因显示在面板上。
@@ -355,7 +340,6 @@ fn wire(ui: &Panel) {
     ui.on_toggle_current(|| with_panel(Controller::toggle_current));
     ui.on_open_source(|| with_panel(Controller::open_source));
     ui.on_open_shelf(|| with_panel(Controller::open_shelf));
-    ui.on_float_todos(|| with_panel(Controller::float_todos));
     ui.on_move_item(|up| with_panel(move |panel| panel.move_selected(up)));
     ui.on_delete_item(|| with_panel(Controller::delete_selected));
     ui.on_restore_item(|| with_panel(Controller::restore_selected));
@@ -440,8 +424,6 @@ pub(crate) struct Controller {
     focused: bool,
     dark: bool,
     hwnd_ready: bool,
-    /// 这次显示来自到期通知。前台失败时不收起，并再显示一次以盖过 `SW_HIDE`。
-    from_notification: bool,
     /// 这次显示是退出受阻的提示。前台失败时不收起，错误条要留在窗口上。
     quit_notice: bool,
     external: ExternalAi,
@@ -539,27 +521,6 @@ impl Controller {
         self.present();
     }
 
-    fn open_notification(&mut self, item_id: &str) {
-        self.from_notification = true;
-        self.open_target(&PanelTarget::Todo {
-            item_id: item_id.to_owned(),
-        });
-        self.from_notification = false;
-    }
-
-    /// 合并补发：待办标签、收件箱，不选中任何一条。
-    fn open_notification_inbox(&mut self) {
-        self.from_notification = true;
-        self.exit_triage();
-        self.tab = PanelTab::Todo;
-        self.prepare();
-        self.view = panel::default_view(&self.lists);
-        self.selected = None;
-        self.rebuild();
-        self.present();
-        self.from_notification = false;
-    }
-
     fn open_target(&mut self, target: &PanelTarget) {
         self.exit_triage();
         self.tab = match target {
@@ -646,26 +607,16 @@ impl Controller {
         {
             bar_win::move_window(hwnd, origin.0, origin.1);
         }
-        if self.from_notification
-            && let Some(hwnd) = hwnd
-        {
-            bar_win::reveal_activated_window(hwnd);
-        }
         // 没拿到前台就收起。visible 已经是真，但失焦收起还要求曾经拿到焦点；
         // 焦点没到时会停在已显示，下一次热角再 show 也出不来。规格没写这种失败，待定。
-        // 到期通知是用户点开来的，前台失败时仍留着，否则定位和「找不到待办」都看不见。
         match hwnd.map(bar_win::bring_to_front) {
             Some(bar_win::ForegroundTake::Plain) => {}
             Some(bar_win::ForegroundTake::AfterInput) => {
                 self.store.log_info("面板在注入输入后到前台");
             }
             Some(bar_win::ForegroundTake::Failed) | None => {
-                if self.from_notification || self.quit_notice {
-                    self.store.log_warn(if self.from_notification {
-                        "到期通知已打开面板，但没有到前台"
-                    } else {
-                        "退出提示已打开面板，但没有到前台"
-                    });
+                if self.quit_notice {
+                    self.store.log_warn("退出提示已打开面板，但没有到前台");
                     return;
                 }
                 self.store.log_warn(if hwnd.is_none() {
@@ -1142,11 +1093,6 @@ impl Controller {
             self.error = Some(format!("打开失败：{err}"));
             self.push_error();
         }
-    }
-
-    /// 待办页的「悬浮」：打开全程序唯一的待办悬浮窗。已经打开时只把焦点给它。
-    fn float_todos(&mut self) {
-        self.finish(crate::todo_float::open(), false);
     }
 
     /// 「打开关联收纳」：切到收纳并选中关联这条待办的分组，关联多个时选第一个。

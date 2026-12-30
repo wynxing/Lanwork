@@ -4,7 +4,7 @@
 //! 面板在 `panel`，设置页在 `settings_page`，搜索条在 `searchbar`，应用墙在 `appwall`，热角轮询在 `hotcorner`。
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +41,6 @@ use crate::registry::{apply_startup, read_system_theme};
 use crate::searchbar;
 use crate::settings_page::SettingsServices;
 use crate::shelf_float;
-use crate::todo_float;
 use crate::{AppWall, Panel, SearchBar, Tray};
 
 pub(crate) fn run() -> i32 {
@@ -206,7 +205,6 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
             store.clone(),
         );
     }
-    todo_float::install(todos.clone(), store.clone());
     float_shell::install(store.clone(), todos.clone(), config.clone());
     for line in lanwork_core::panel::recover_previous(&store.data_dir()) {
         store.log_warn(&line);
@@ -218,7 +216,7 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
     {
         float_shell::schedule_demo();
     }
-    float_group::install(notes.clone(), shelves.clone(), todos.clone(), store.clone());
+    float_group::install(notes.clone(), shelves.clone(), store.clone());
     panel::install(
         panel_ui.clone_strong(),
         todos.clone(),
@@ -234,9 +232,9 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
         store.clone(),
     );
     refresh_theme(&config, store);
-    refresh_badge(&tray, &todos, store);
+    paint_tray(&tray);
     wire_tray(&tray);
-    watch_changes(&tray, &todos, store);
+    watch_changes(store);
     let config_theme = config.clone();
     let store_theme = store.clone();
     platform.set_theme_callback(Box::new(move || {
@@ -246,9 +244,7 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
         store.log_warn(&format!("热角轮询没有启动：{err}"));
     }
     crate::update::start(store.clone());
-    // 通用通知初始化独立于待办提醒，且排在面板安装之后，避免启动期积压的点击被丢弃。
     crate::toast::install(store.clone(), installed);
-    crate::remind::install(todos.clone(), config.clone(), store.clone());
 
     // 事件循环起来之后，给 winit 的隐藏目标窗口装上外部关闭。搜索条和面板的 WM_CLOSE 在各自的 install 里。
     let _ = slint::invoke_from_event_loop(crate::session_close::install);
@@ -368,17 +364,10 @@ fn wire_tray(tray: &Tray) {
     tray.on_quit(|| request_quit_from(QuitSource::Tray));
 }
 
-fn watch_changes(tray: &Tray, todos: &TodoCommands, store: &Store) {
-    let weak = tray.as_weak();
-    let todos = todos.clone();
-    let store = store.clone();
+fn watch_changes(store: &Store) {
     let events = store.subscribe();
     std::thread::spawn(move || {
         while let Ok(event) = events.recv() {
-            if event.kind == EntityKind::Config {
-                let _ = slint::invoke_from_event_loop(crate::remind::on_external);
-                continue;
-            }
             if event.kind == EntityKind::Note {
                 let id = event.id.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -399,18 +388,9 @@ fn watch_changes(tray: &Tray, todos: &TodoCommands, store: &Store) {
             if event.kind != EntityKind::Todo {
                 continue;
             }
-            let weak = weak.clone();
-            let todos = todos.clone();
-            let store = store.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(tray) = weak.upgrade() else {
-                    return;
-                };
-                refresh_badge(&tray, &todos, &store);
-                crate::remind::on_external();
+            let _ = slint::invoke_from_event_loop(|| {
                 panel::on_todos_changed();
                 shelf_float::on_todos_changed();
-                todo_float::on_todos_changed();
                 float_shell::on_todos_changed();
             });
         }
@@ -443,32 +423,7 @@ pub(crate) fn unix_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn refresh_overdue(todos: &TodoCommands, store: &Store) {
-    let tray = TRAY.with(|cell| cell.borrow().as_ref().and_then(slint::Weak::upgrade));
-    if let Some(tray) = tray {
-        refresh_badge(&tray, todos, store);
-    }
-}
-
-fn refresh_badge(tray: &Tray, todos: &TodoCommands, store: &Store) {
-    let overdue = match local_today() {
-        Some(today) => match todos.overdue_count(today) {
-            Ok(count) => count,
-            Err(err) => {
-                store.log_warn(&format!("逾期数量读取失败：{err}"));
-                0
-            }
-        },
-        None => {
-            store.log_warn("读不到本地日期，不显示逾期数字");
-            0
-        }
-    };
-    OVERDUE.store(overdue, Ordering::Release);
-    paint_tray(tray);
-}
-
-/// 有新版本时在托盘图标右上角加一个小点。逾期徽章仍在右下角。
+/// 有新版本时在托盘图标右上角加一个小点。
 pub(crate) fn set_update_dot(on: bool) {
     UPDATE_DOT.store(on, Ordering::Release);
     let tray = TRAY.with(|cell| cell.borrow().as_ref().and_then(slint::Weak::upgrade));
@@ -478,13 +433,12 @@ pub(crate) fn set_update_dot(on: bool) {
 }
 
 fn paint_tray(tray: &Tray) {
-    let overdue = OVERDUE.load(Ordering::Acquire);
     let update = UPDATE_DOT.load(Ordering::Acquire);
-    tray.set_badge_icon(tray_image(overdue, update));
+    tray.set_badge_icon(tray_image(update));
 }
 
-fn tray_image(overdue: u32, update: bool) -> slint::Image {
-    let rgba = tray_icon_marked(overdue, update);
+fn tray_image(update: bool) -> slint::Image {
+    let rgba = tray_icon_marked(0, update);
     let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(TRAY_ICON_PX, TRAY_ICON_PX);
     for (pixel, chunk) in buffer
         .make_mut_slice()
@@ -517,7 +471,6 @@ pub(crate) fn refresh_theme(config: &ConfigCommands, store: &Store) {
     panel::apply_theme(dark);
     note_float::apply_theme(dark);
     shelf_float::apply_theme(dark);
-    todo_float::apply_theme(dark);
     float_shell::apply_theme(dark);
 }
 
@@ -540,7 +493,6 @@ thread_local! {
 }
 
 static QUIT: QuitGate = QuitGate::new();
-static OVERDUE: AtomicU32 = AtomicU32::new(0);
 static UPDATE_DOT: AtomicBool = AtomicBool::new(false);
 /// 已经决定结束进程。安装助手起不来时清掉，用户可以再退出一次。
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -620,7 +572,6 @@ fn attempt_quit() {
 fn finish_exit() {
     EXITING.store(true, Ordering::Release);
     shelf_float::save_for_quit();
-    todo_float::save_for_quit();
     float_shell::save_for_quit();
     searchbar::flush_usage();
     if crate::update::spawn_pending_install().is_err() {

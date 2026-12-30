@@ -102,7 +102,6 @@ export component Panel inherits Window {
     callback keep-local-todo();
     callback keep-external-todo();
     callback open-shelf();
-    callback float-todos();
 
     // 处理模式。收件箱有未完成条目时，清单顶部有「处理 N 条」。
     in property <bool> show-process: false;
@@ -697,14 +696,6 @@ export component Panel inherits Window {
                                 danger: true;
                                 clicked => {
                                     root.delete-list();
-                                }
-                            }
-
-                            Btn {
-                                text: "悬浮";
-                                c: root.c;
-                                clicked => {
-                                    root.float-todos();
                                 }
                             }
                         }

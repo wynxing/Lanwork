@@ -1,4 +1,4 @@
-//! 便签、收纳、待办和工具悬浮窗的叠页。几何在 `lanwork_core::panel::float_stack`，这里只接窗口。
+//! 便签、收纳和工具悬浮窗的叠页。几何在 `lanwork_core::panel::float_stack`，这里只接窗口。
 //!
 //! 一叠同一时刻只显示一页。其余页的窗口藏着，不释放。彩色圆点挂在边框外，与窗口左边缘对齐。
 //! 关掉窗口不删成员和位置，并马上记成下次不打开。
@@ -19,12 +19,11 @@ use lanwork_core::panel::{
 };
 use lanwork_core::shelves::ShelfCommands;
 use lanwork_core::storage::Store;
-use lanwork_core::todos::{FloatWindowFile, TodoCommands};
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 
 use crate::float_dock::{self, SavedFloat};
-use crate::{StackTab, float_shell, note_float, shelf_float, todo_float};
+use crate::{StackTab, float_shell, note_float, shelf_float};
 
 struct Tracked {
     saved: SavedFloat,
@@ -56,7 +55,6 @@ enum DotLayer {
 struct Live {
     notes: Option<NoteCommands>,
     shelves: Option<ShelfCommands>,
-    todos: TodoCommands,
     store: Store,
     stacks: HashMap<String, PageStack>,
     member: HashMap<StackPage, String>,
@@ -71,19 +69,13 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn install(
-    notes: Option<NoteCommands>,
-    shelves: Option<ShelfCommands>,
-    todos: TodoCommands,
-    store: Store,
-) {
+pub(crate) fn install(notes: Option<NoteCommands>, shelves: Option<ShelfCommands>, store: Store) {
     crate::bar_win::add_move_hook(on_tab_move);
     crate::float_frame::set_log(store.clone());
     LIVE.with(|cell| {
         *cell.borrow_mut() = Some(Live {
             notes,
             shelves,
-            todos,
             store,
             stacks: HashMap::new(),
             member: HashMap::new(),
@@ -131,7 +123,6 @@ fn page_label(page: &StackPage) -> String {
     match page {
         StackPage::Note(id) => format!("note:{id}"),
         StackPage::Shelf(id) => format!("shelf:{id}"),
-        StackPage::Todo => "todo".to_owned(),
         StackPage::Tool(id) => format!("tool:{id}"),
     }
 }
@@ -578,7 +569,6 @@ impl Live {
         match &solo.page {
             StackPage::Note(id) => note_float::open(id).is_ok(),
             StackPage::Shelf(id) => shelf_float::open(id).is_ok(),
-            StackPage::Todo => todo_float::open().is_ok(),
             StackPage::Tool(id) => float_shell::open_tool(id).is_ok(),
         }
     }
@@ -626,25 +616,6 @@ impl Live {
                         .log_warn(&format!("叠页没有还原，收纳列表读不出来：{err}"));
                     return None;
                 }
-            }
-        }
-        match self.todos.read_float_window() {
-            Ok(FloatWindowFile::Record(record)) => {
-                pages.push(SessionCandidate {
-                    page: StackPage::Todo,
-                    slot: record.stack,
-                    geometry: record.geometry,
-                    dock: record.dock,
-                    shown: record.shown == Some(true),
-                });
-            }
-            Ok(FloatWindowFile::UnsupportedSchema) => {
-                self.store
-                    .log_warn("todo-float.json 的 schemaVersion 不受支持，叠页还原跳过待办悬浮窗");
-            }
-            Err(err) => {
-                self.store
-                    .log_warn(&format!("待办悬浮窗位置没有读出来，叠页还原跳过它：{err}"));
             }
         }
         pages.extend(float_shell::session_tools());
@@ -703,17 +674,6 @@ impl Live {
                     }
                 }
             }
-            StackPage::Todo => match self.todos.read_float_window() {
-                Ok(FloatWindowFile::Record(record)) if record.shown == Some(shown) => false,
-                Ok(FloatWindowFile::UnsupportedSchema) => false,
-                _ => match self.todos.set_float_shown(shown) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        self.store.log_warn(&format!("悬浮窗没有记下 todo：{err}"));
-                        false
-                    }
-                },
-            },
             StackPage::Tool(id) => float_shell::record_open(&self.store, id, shown),
         }
     }
@@ -757,7 +717,6 @@ impl Live {
                     .and_then(|group| group.float_shown)
                     == Some(true)
             }
-            StackPage::Todo => self.todo_record().and_then(|record| record.shown) == Some(true),
             StackPage::Tool(id) => float_shell::file_open(id),
         }
     }
@@ -790,15 +749,6 @@ impl Live {
                 }
             }
         }
-        if let Ok(FloatWindowFile::Record(record)) = self.todos.read_float_window()
-            && let Some(slot) = record.stack
-            && slot.id == id
-        {
-            members.push(StackMember {
-                page: StackPage::Todo,
-                slot,
-            });
-        }
         members.extend(float_shell::stack_members(id));
         members
     }
@@ -815,7 +765,6 @@ impl Live {
                 .as_ref()
                 .and_then(|shelves| shelves.get(id).ok())
                 .and_then(|group| group.float_stack),
-            StackPage::Todo => self.todo_record().and_then(|record| record.stack),
             StackPage::Tool(id) => float_shell::read_slot(id),
         }
     }
@@ -836,26 +785,7 @@ impl Live {
                     dock: group.float_dock,
                 })
             }
-            StackPage::Todo => {
-                let record = self.todo_record()?;
-                Some(SavedFloat {
-                    geometry: record.geometry?,
-                    dock: record.dock,
-                })
-            }
             StackPage::Tool(id) => float_shell::disk_saved(id),
-        }
-    }
-
-    fn todo_record(&self) -> Option<lanwork_core::todos::FloatWindowRecord> {
-        match self.todos.read_float_window() {
-            Ok(FloatWindowFile::Record(record)) => Some(record),
-            Ok(FloatWindowFile::UnsupportedSchema) => None,
-            Err(err) => {
-                self.store
-                    .log_warn(&format!("待办悬浮窗位置没有读出来：{err}"));
-                None
-            }
         }
     }
 
@@ -917,12 +847,6 @@ impl Live {
                     .map_err(|err| err.to_string())
                     .err()
             }),
-            StackPage::Todo => self
-                .todos
-                .set_float_geometry(saved.geometry, saved.dock)
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-                .err(),
             StackPage::Tool(id) => {
                 float_shell::write_geometry(id, saved);
                 None
@@ -950,12 +874,6 @@ impl Live {
                     .map_err(|err| err.to_string())
                     .err()
             }),
-            StackPage::Todo => self
-                .todos
-                .set_float_stack(slot)
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-                .err(),
             StackPage::Tool(id) => {
                 float_shell::write_slot(id, slot);
                 None
@@ -979,7 +897,6 @@ impl Live {
                 .as_ref()
                 .and_then(|shelves| shelves.get(id).ok())
                 .is_some(),
-            StackPage::Todo => true,
             StackPage::Tool(id) => float_shell::tool_openable(&self.store, id),
         }
     }
@@ -1112,18 +1029,6 @@ impl Live {
                     true
                 }
             }
-            StackPage::Todo => {
-                if !todo_float::contains()
-                    && let Err(message) = todo_float::open()
-                {
-                    self.store
-                        .log_warn(&format!("叠页里的待办没有打开：{message}"));
-                    false
-                } else {
-                    todo_float::present(saved, pages, index);
-                    true
-                }
-            }
             StackPage::Tool(id) => {
                 if !float_shell::contains(id)
                     && let Err(message) = float_shell::open_tool(id)
@@ -1147,7 +1052,6 @@ impl Live {
         match page {
             StackPage::Note(id) => note_float::park(id),
             StackPage::Shelf(id) => shelf_float::park(id),
-            StackPage::Todo => todo_float::park(),
             StackPage::Tool(id) => float_shell::park(id),
         }
         self.shown.remove(page);
@@ -1157,7 +1061,6 @@ impl Live {
         match page {
             StackPage::Note(id) => note_float::set_chrome(id, pages, index),
             StackPage::Shelf(id) => shelf_float::set_chrome(id, pages, index),
-            StackPage::Todo => todo_float::set_chrome(pages, index),
             StackPage::Tool(id) => float_shell::set_chrome(id, pages, index),
         }
     }
@@ -1166,7 +1069,6 @@ impl Live {
         match page {
             StackPage::Note(id) => note_float::view(id),
             StackPage::Shelf(id) => shelf_float::view(id),
-            StackPage::Todo => todo_float::view(),
             StackPage::Tool(id) => float_shell::view(id),
         }
     }
