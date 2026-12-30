@@ -1,7 +1,7 @@
 //! 搜索条窗口：热键显示与收起、输入交给查询调度、结果列表和打开动作。
 //! 右侧按钮打开应用墙（`appwall`）。应用墙打开时这个窗口隐藏，文字留在输入框。
 //!
-//! 待办和便签结果的落点是面板（`panel`）；便签结果的 Ctrl+Enter 悬浮（`note_float`）。`/note` 快速收集在这里接通预览和提交。
+//! 便签结果的落点是面板（`panel`）；便签结果的 Ctrl+Enter 悬浮（`note_float`）。`/note` 快速收集在这里接通预览和提交。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1935,9 +1935,7 @@ impl Bar {
                 self.launch(action, usage, query);
             }
             RowAction::CleanStartMenu { .. } | RowAction::UninstallApp => {}
-            RowAction::PanelTodo { .. }
-            | RowAction::PanelNote { .. }
-            | RowAction::FloatNote { .. } => {
+            RowAction::PanelNote { .. } | RowAction::FloatNote { .. } => {
                 self.note_usage(&usage, &query);
                 self.hide();
                 hand_off(action);
@@ -2021,12 +2019,9 @@ impl Bar {
     }
 }
 
-/// 待办和便签结果打开面板并定位；便签结果的 Ctrl+Enter 悬浮该便签。
+/// 便签结果打开面板并定位；便签结果的 Ctrl+Enter 悬浮该便签。
 fn hand_off(action: RowAction) {
     match action {
-        RowAction::PanelTodo { item_id, .. } => {
-            crate::panel::open_target(PanelTarget::Todo { item_id });
-        }
         RowAction::PanelNote { id } => {
             crate::panel::open_target(PanelTarget::Note { note_id: id });
         }
@@ -2047,7 +2042,6 @@ pub(crate) fn run_shell(action: &RowAction) -> Result<(), LaunchError> {
         RowAction::OpenFolder(folder) => launch(&path_target(&folder.to_string_lossy())),
         RowAction::WebSearch { url } => launch(&LaunchTarget::Url { url: url.clone() }),
         RowAction::HideApp { .. }
-        | RowAction::PanelTodo { .. }
         | RowAction::PanelNote { .. }
         | RowAction::FloatNote { .. }
         | RowAction::CleanStartMenu { .. }
@@ -2103,7 +2097,6 @@ fn app_action(action: ResultMenuAction) -> Option<AppMenuAction> {
 fn glyph(detail: &RowDetail) -> i32 {
     match detail {
         RowDetail::App(_) => 0,
-        RowDetail::Todo { .. } => 1,
         RowDetail::Note { .. } => 2,
         RowDetail::File { .. } => 3,
         RowDetail::Folder { .. } => 4,

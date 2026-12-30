@@ -1,8 +1,6 @@
-//! 待办、便签和收纳引用的常驻索引。
+//! 便签和收纳引用的常驻索引。
 //!
 //! 查询只读这份内存。变更来自 `EntityChanged` 之后对服务内存的重读，不读盘。
-
-use std::collections::HashMap;
 
 use crate::notes::{NoteCommands, display_title};
 use crate::panel::shelf_source;
@@ -10,25 +8,15 @@ use crate::search::{
     FieldInput, FieldRole, Hit, MatchIndex, SearchGroup, prepare, query_prepared, rank_hits,
 };
 use crate::shelves::{ShelfCommands, normalize_web_url, web_display_name};
-use crate::todos::TodoCommands;
 
 use super::model::{RowDetail, SearchRow, UsageKey};
 use super::usage::{UsageBook, rank_weight};
 
 pub(crate) struct MemoryIndex {
-    todos: Vec<IndexedTodo>,
-    todo_match: MatchIndex,
     notes: Vec<IndexedNote>,
     note_match: MatchIndex,
     shelves: Vec<IndexedShelf>,
     shelf_match: MatchIndex,
-}
-
-struct IndexedTodo {
-    item_id: String,
-    list_id: String,
-    list_name: String,
-    title: String,
 }
 
 struct IndexedNote {
@@ -52,41 +40,11 @@ enum ShelfHit {
 impl MemoryIndex {
     pub(crate) fn empty() -> Self {
         Self {
-            todos: Vec::new(),
-            todo_match: MatchIndex::new(),
             notes: Vec::new(),
             note_match: MatchIndex::new(),
             shelves: Vec::new(),
             shelf_match: MatchIndex::new(),
         }
-    }
-
-    pub(crate) fn rebuild_todos(&mut self, todos: &TodoCommands) -> Result<(), String> {
-        let names = list_names(todos)?;
-        let snapshot = todos.index_snapshot().map_err(|err| err.to_string())?;
-        let mut rows = Vec::with_capacity(snapshot.len());
-        let mut match_index = MatchIndex::new();
-        for (index, entry) in snapshot.into_iter().enumerate() {
-            let Some(id) = u64::try_from(index).ok() else {
-                break;
-            };
-            match_index.insert(
-                id,
-                &[FieldInput {
-                    role: FieldRole::Name,
-                    text: &entry.title,
-                }],
-            );
-            rows.push(IndexedTodo {
-                list_name: names.get(&entry.list_id).cloned().unwrap_or_default(),
-                item_id: entry.item_id,
-                list_id: entry.list_id,
-                title: entry.title,
-            });
-        }
-        self.todos = rows;
-        self.todo_match = match_index;
-        Ok(())
     }
 
     pub(crate) fn rebuild_notes(&mut self, notes: &NoteCommands) {
@@ -193,30 +151,8 @@ impl MemoryIndex {
         self.shelf_match = match_index;
     }
 
-    pub(crate) fn todo_ids(&self) -> Vec<String> {
-        self.todos.iter().map(|row| row.item_id.clone()).collect()
-    }
-
     pub(crate) fn note_ids(&self) -> Vec<String> {
         self.notes.iter().map(|row| row.id.clone()).collect()
-    }
-
-    pub(crate) fn rank_todos(
-        &self,
-        text: &str,
-        usage: &UsageBook,
-        query_hash: Option<&str>,
-    ) -> Vec<SearchRow> {
-        let hits = self.todo_match.query(text);
-        let counts = self
-            .todos
-            .iter()
-            .map(|row| rank_weight(usage, query_hash, &UsageKey::Todo(row.item_id.clone())))
-            .collect::<Vec<_>>();
-        rank_hits(&hits, |id| counts.get(id as usize).copied().unwrap_or(0))
-            .into_iter()
-            .filter_map(|hit| self.todo_row(hit))
-            .collect()
     }
 
     pub(crate) fn rank_notes(
@@ -253,23 +189,6 @@ impl MemoryIndex {
             .into_iter()
             .filter_map(|hit| self.shelf_row(hit))
             .collect()
-    }
-
-    fn todo_row(&self, hit: Hit) -> Option<SearchRow> {
-        let index = usize::try_from(hit.id).ok()?;
-        let row = self.todos.get(index)?;
-        Some(SearchRow {
-            group: SearchGroup::Todo,
-            kind: Some(hit.kind),
-            usage: UsageKey::Todo(row.item_id.clone()),
-            label: row.title.clone(),
-            location: row.list_name.clone(),
-            icon: None,
-            detail: RowDetail::Todo {
-                list_id: row.list_id.clone(),
-                item_id: row.item_id.clone(),
-            },
-        })
     }
 
     fn note_row(&self, hit: Hit, query: &str) -> Option<SearchRow> {
@@ -345,11 +264,6 @@ fn icon_for_path(path: &str) -> Option<super::model::IconKey> {
             index: 0,
         })
     }
-}
-
-fn list_names(todos: &TodoCommands) -> Result<HashMap<String, String>, String> {
-    let lists = todos.lists().map_err(|err| err.to_string())?;
-    Ok(lists.into_iter().map(|list| (list.id, list.name)).collect())
 }
 
 /// 正文命中时，返回第一次单独命中的那一行。

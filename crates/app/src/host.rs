@@ -25,7 +25,6 @@ use lanwork_core::shelves::ShelfCommands;
 use lanwork_core::storage::{
     BootHooks, EntityKind, Error as StorageError, Log, LogSettings, Store, resolve_from_process,
 };
-use lanwork_core::todos::TodoCommands;
 use lanwork_core::update::{Edition, edition_of};
 use slint::ComponentHandle;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -165,10 +164,9 @@ fn run_primary(store: &Store, primary: instance::Primary) -> Result<(), String> 
         note_float::install(notes.clone(), store.clone());
     }
     let shelves = open_shelves(store);
-    let todos = TodoCommands::open_legacy_snapshot(store.clone());
     let dispatch = notes
         .clone()
-        .and_then(|notes| open_dispatch(store, &todos, notes, shelves.clone()));
+        .and_then(|notes| open_dispatch(store, notes, shelves.clone()));
     let mut icons = None;
     if let Some(dispatch) = &dispatch {
         dispatch.set_web_search_engine(config.current().web_search_engine);
@@ -285,7 +283,6 @@ fn open_shelves(store: &Store) -> Option<ShelfCommands> {
 /// 应用索引和文件索引，然后建内存索引。失败时写日志，搜索条按热键不出现。
 fn open_dispatch(
     store: &Store,
-    todos: &TodoCommands,
     notes: NoteCommands,
     shelves: Option<ShelfCommands>,
 ) -> Option<Arc<Dispatch>> {
@@ -306,11 +303,7 @@ fn open_dispatch(
     }
     let dispatch = Dispatch::open(
         store.clone(),
-        Services {
-            todos: todos.clone(),
-            notes,
-            shelves,
-        },
+        Services { notes, shelves },
         apps,
         FileCommands::open(store.clone()),
     );

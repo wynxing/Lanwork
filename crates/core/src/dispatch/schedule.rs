@@ -20,8 +20,7 @@ use crate::search::{
     open_folder_label, open_website, present, rank_hits,
 };
 use crate::shelves::{ShelfCommands, normalize_path, normalize_web_url};
-use crate::storage::{self, EntityKind, Error as StorageError, StartupError, Store};
-use crate::todos::TodoCommands;
+use crate::storage::{self, EntityKind, Error as StorageError, Store};
 
 use super::icon::{IconCache, IconLoader, UserBatch};
 use super::icon_disk::ICON_DISK_DIR;
@@ -201,11 +200,10 @@ impl FileLookup for FileCommands {
     }
 }
 
-/// 待办、便签和收纳服务。索引在启动完成之后读它们的内存。
+/// 便签和收纳服务。索引在启动完成之后读它们的内存。
 ///
 /// 收纳打不开时 `shelves` 为 `None`，搜索里的「网页」组为空。
 pub struct Services {
-    pub todos: TodoCommands,
     pub notes: NoteCommands,
     pub shelves: Option<ShelfCommands>,
 }
@@ -220,9 +218,9 @@ pub struct Sides<A, F, C, I> {
 
 /// 搜索条和面板共用的查询调度。
 ///
-/// 调用顺序：`TodoCommands::boot` 成功，再 `NoteCommands::open`（导入恢复会换文件），
+/// 调用顺序：`Store::boot` 成功，再 `NoteCommands::open`（导入恢复会换文件），
 /// 然后 [`Dispatch::build`]。这几份服务必须就是正在写入的那一份；克隆仍共享内存。
-/// 查询时不读盘。变更消息发出时，待办、便签和收纳的内存已经是新值。
+/// 查询时不读盘。变更消息发出时，便签和收纳的内存已经是新值。
 pub struct Dispatch {
     store: Store,
     inner: Mutex<Inner>,
@@ -237,7 +235,6 @@ pub struct Dispatch {
 
 struct Inner {
     usage: Arc<UsageHandle>,
-    todos: TodoCommands,
     notes: NoteCommands,
     shelves: Option<ShelfCommands>,
     index: MemoryIndex,
@@ -262,7 +259,7 @@ struct SearchState {
     generation: u64,
     text: String,
     start_ns: u64,
-    /// 本地分组已经放进这次搜索。文件请求要等它为真，避免文件行先于应用、待办和便签出现。
+    /// 本地分组已经放进这次搜索。文件请求要等它为真，避免文件行先于应用、便签出现。
     local_ready: bool,
     local_groups: Vec<RankedGroup<SearchRow>>,
     file_hits: Vec<FileHit>,
@@ -372,7 +369,6 @@ impl Dispatch {
             usage: Arc::clone(&usage),
             inner: Mutex::new(Inner {
                 usage,
-                todos: services.todos,
                 notes: services.notes,
                 shelves: services.shelves,
                 index: MemoryIndex::empty(),
@@ -396,9 +392,7 @@ impl Dispatch {
     pub fn build(&self) -> Result<(), DispatchError> {
         let built = self.store.build_index(|_| {
             let mut inner = storage::lock_mutex(&self.inner);
-            inner
-                .rebuild()
-                .map_err(|message| StorageError::Startup(StartupError::Load { message }))?;
+            inner.rebuild();
             inner.built = true;
             Ok(())
         });
@@ -740,11 +734,6 @@ impl Dispatch {
     }
 
     #[must_use]
-    pub fn resident_todo_ids(&self) -> Vec<String> {
-        storage::lock_mutex(&self.inner).index.todo_ids()
-    }
-
-    #[must_use]
     pub fn resident_note_ids(&self) -> Vec<String> {
         storage::lock_mutex(&self.inner).index.note_ids()
     }
@@ -807,36 +796,27 @@ impl Dispatch {
 }
 
 impl Inner {
-    fn rebuild(&mut self) -> Result<(), String> {
-        self.index.rebuild_todos(&self.todos)?;
+    fn rebuild(&mut self) {
         self.index.rebuild_notes(&self.notes);
         self.index.rebuild_shelves(self.shelves.as_ref());
         while self.changes.try_recv().is_ok() {}
-        self.index.rebuild_todos(&self.todos)?;
         self.index.rebuild_notes(&self.notes);
         self.index.rebuild_shelves(self.shelves.as_ref());
-        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), DispatchError> {
         if !self.built {
             return Err(DispatchError::NotReady);
         }
-        let mut todo = false;
         let mut note = false;
         let mut shelf = false;
         while let Ok(event) = self.changes.try_recv() {
             match event.kind {
-                EntityKind::Todo => todo = true,
+                EntityKind::Todo => {}
                 EntityKind::Note => note = true,
                 EntityKind::Shelf => shelf = true,
                 EntityKind::Config => {}
             }
-        }
-        if todo {
-            self.index
-                .rebuild_todos(&self.todos)
-                .map_err(DispatchError::Index)?;
         }
         if note {
             self.index.rebuild_notes(&self.notes);
@@ -848,16 +828,11 @@ impl Inner {
     }
 
     fn usage_keep(&self) -> UsageKeep {
-        let mut keep = UsageKeep::default();
-        if let Ok(lists) = self.todos.lists() {
-            keep.todos_known = true;
-            for list in lists {
-                for item in list.items {
-                    keep.todos.insert(item.id);
-                }
-            }
-        }
-        keep.notes_known = true;
+        // 不读取历史待办来裁剪旧版使用记录。它们仍能随使用文件往返。
+        let mut keep = UsageKeep {
+            notes_known: true,
+            ..UsageKeep::default()
+        };
         for note in self.notes.list() {
             keep.notes.insert(note.id);
         }
@@ -1259,13 +1234,6 @@ fn local_groups(
             items: app_rows,
         });
     }
-    let todos = index.rank_todos(text, usage, query_hash);
-    if !todos.is_empty() {
-        groups.push(RankedGroup {
-            group: SearchGroup::Todo,
-            items: todos,
-        });
-    }
     let notes = index.rank_notes(text, usage, query_hash);
     if !notes.is_empty() {
         groups.push(RankedGroup {
@@ -1577,7 +1545,6 @@ mod tests {
     };
     use crate::notes::{NoteCommands, NoteInput};
     use crate::storage::{Store, StorePaths};
-    use crate::todos::TodoCommands;
 
     use crate::search::{DirItem, PathRead};
 
@@ -1686,13 +1653,11 @@ mod tests {
             local_app_data: root.join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         let dispatch = Arc::new(Dispatch::new(
             store.clone(),
             Services {
-                todos,
                 notes: notes.clone(),
                 shelves: None,
             },
@@ -1840,14 +1805,12 @@ mod tests {
             local_app_data: root.join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         notes.create(&input(r"C:\tmp 笔记")).unwrap();
         let dispatch = Dispatch::new(
             store,
             Services {
-                todos,
                 notes,
                 shelves: None,
             },
@@ -2018,13 +1981,11 @@ mod tests {
             local_app_data: root.join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         let dispatch = Dispatch::new(
             store,
             Services {
-                todos,
                 notes,
                 shelves: None,
             },
@@ -2096,14 +2057,12 @@ mod tests {
             local_app_data: root2.join("local"),
         })
         .unwrap();
-        let todos2 = TodoCommands::open(store2.clone());
-        todos2.boot().unwrap();
+        store2.boot(crate::storage::BootHooks::new()).unwrap();
         let notes2 = NoteCommands::open(store2.clone()).unwrap();
         let now2 = Arc::new(AtomicU64::new(0));
         let dispatch2 = Dispatch::new(
             store2,
             Services {
-                todos: todos2,
                 notes: notes2,
                 shelves: None,
             },
@@ -2165,8 +2124,7 @@ mod tests {
             local_app_data: temp.path.join("local"),
         })
         .unwrap();
-        let todos = TodoCommands::open(store.clone());
-        todos.boot().unwrap();
+        store.boot(crate::storage::BootHooks::new()).unwrap();
         let notes = NoteCommands::open(store.clone()).unwrap();
         let active = notes
             .create(&NoteInput {
@@ -2191,7 +2149,6 @@ mod tests {
         let dispatch = Dispatch::new(
             store,
             Services {
-                todos,
                 notes: notes.clone(),
                 shelves: None,
             },
