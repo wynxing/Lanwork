@@ -801,7 +801,8 @@ fn normalize_slashes(raw: &str) -> String {
 }
 
 fn normalize_rel_segments(raw: &str) -> String {
-    let parts: Vec<&str> = raw
+    let normalized = normalize_slashes(raw);
+    let parts: Vec<&str> = normalized
         .split('/')
         .filter(|part| !part.is_empty() && *part != "." && *part != "..")
         .collect();
@@ -1061,6 +1062,51 @@ mod tests {
         let stale = BackupError::Rejected("备份包内容已变化或损坏，请重新预览");
         assert!(is_stale_preview_error(&stale));
         assert_eq!(safe_import_error_category(&stale), "预览已失效");
+    }
+
+    #[test]
+    fn rollback_display_path_normalizes_backslashes_and_control_chars() {
+        let base = Path::new("/demo/lanwork");
+        assert_eq!(
+            rollback_display_path(&base.join(r"backups\import-1.zip"), base).as_deref(),
+            Some("backups/import-1.zip")
+        );
+        assert_eq!(
+            rollback_display_path(&base.join(r"backups\nested\import-2-1.zip"), base).as_deref(),
+            Some("backups/nested/import-2-1.zip")
+        );
+        assert_eq!(
+            rollback_display_path(&base.join("backups\\.\\imp\nort-1.zip"), base).as_deref(),
+            Some("backups/import-1.zip")
+        );
+        assert_eq!(
+            rollback_display_path(&base.join("backups\\..\\import-3.zip"), base).as_deref(),
+            Some("backups/import-3.zip")
+        );
+        assert_eq!(
+            rollback_display_path(
+                Path::new(r"C:\Users\bob\Lanwork\backups\import-2-1.zip"),
+                Path::new(r"C:\Users\bob\Lanwork\")
+            )
+            .as_deref(),
+            Some("backups/import-2-1.zip")
+        );
+        assert_eq!(
+            rollback_display_path(Path::new(r"C:\Users\bob\other\secret.zip"), base).as_deref(),
+            Some("secret.zip")
+        );
+        assert_eq!(
+            rollback_display_path(&base.join(r"backups\D:evil.zip"), base),
+            None
+        );
+        assert_eq!(
+            rollback_display_path(Path::new(r"C:\"), Path::new(r"C:\")),
+            None
+        );
+        assert_eq!(
+            safe_entry_name("todos\\sub\\bad\t.json"),
+            "todos/sub/bad.json"
+        );
     }
 
     #[test]
