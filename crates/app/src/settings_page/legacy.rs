@@ -2,29 +2,15 @@
 //!
 //! 后台线程调用 `BackupCommands::inspect_legacy_todos`、`export_legacy_todos` 与
 //! `export_legacy_todos_from_package`，不阻塞界面，也不在 `push` 或每帧渲染时读盘。
-//! 按 `data_dir` 与递增序号丢弃过期检查结果，避免切换数据目录后残留旧目录计数。
+//! 状态迁移、并发保护与本地/ZIP 分离由核心层 [`LegacyTodoState`] 统一维护。
 
 use std::path::PathBuf;
 
-use lanwork_core::backup::{BackupCommands, LegacyTodoExportError, LegacyTodoExportSummary};
-use lanwork_core::panel::{
-    LEGACY_TODO_CHECKING, LegacyTodoSource, legacy_todo_error_status, legacy_todo_export_status,
-    legacy_todo_filename, legacy_todo_has_local_data, legacy_todo_inspect_status,
-};
+use lanwork_core::backup::{BackupCommands, LegacyTodoExportSummary};
+use lanwork_core::panel::{LegacyTodoSource, legacy_todo_filename};
 use slint::ComponentHandle;
 
 use super::{Hold, Panel, SettingsPage, SettingsPageData, with_settings};
-
-#[derive(Default)]
-pub(super) struct LegacyState {
-    inspected_dir: Option<PathBuf>,
-    seq: u64,
-    inspecting: bool,
-    can_export: bool,
-    status: String,
-    detail: String,
-    is_error: bool,
-}
 
 pub(super) fn wire(ui: &Panel) {
     let data = ui.global::<SettingsPageData>();
@@ -34,53 +20,49 @@ pub(super) fn wire(ui: &Panel) {
     });
 }
 
+fn catch_panic<T>(label: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(format!("{label}时发生异常")))
+}
+
 impl SettingsPage {
     pub(super) fn push_legacy(&self, ui: &Panel) {
         let data = ui.global::<SettingsPageData>();
         let busy = self.busy.get();
         let confirming = self.pending_import.borrow().is_some();
-        let legacy = self.legacy.borrow();
-        data.set_legacy_status(legacy.status.as_str().into());
-        data.set_legacy_detail(legacy.detail.as_str().into());
-        data.set_legacy_error(legacy.is_error);
+        let view = self.legacy.borrow().view();
+        data.set_legacy_status(view.local_status.as_str().into());
+        data.set_legacy_error(view.local_error);
+        data.set_legacy_zip_status(view.zip_status.as_str().into());
+        data.set_legacy_zip_error(view.zip_error);
+        data.set_legacy_detail(view.detail.as_str().into());
+        data.set_legacy_detail_error(view.detail_error);
         if !busy {
             data.set_legacy_export_action("导出历史待办".into());
             data.set_legacy_zip_action("选择备份 ZIP".into());
         }
-        data.set_legacy_export_enabled(
-            !busy && !confirming && !legacy.inspecting && legacy.can_export,
-        );
-        // 即使当前目录零待办，也不禁用或隐藏从旧备份 ZIP 直接提取入口。
+        data.set_legacy_export_enabled(!busy && !confirming && view.can_export);
+        // 即使当前目录零待办或正在检查，也不禁用或隐藏从旧备份 ZIP 直接提取入口。
         data.set_legacy_zip_enabled(!busy && !confirming);
     }
 
-    pub(super) fn ensure_legacy_inspected(&self, ui: &Panel) {
+    pub(super) fn request_legacy_inspect(&self, ui: &Panel) {
+        if self.busy.get() {
+            return;
+        }
         let dir = self.store.data_dir().to_path_buf();
-        let seq = {
-            let mut legacy = self.legacy.borrow_mut();
-            if legacy.inspected_dir.as_deref() == Some(dir.as_path()) {
-                return;
-            }
-            if legacy.inspecting {
-                return;
-            }
-            legacy.seq = legacy.seq.wrapping_add(1);
-            legacy.inspecting = true;
-            legacy.can_export = false;
-            legacy.status = LEGACY_TODO_CHECKING.to_owned();
-            legacy.detail.clear();
-            legacy.is_error = false;
-            legacy.seq
-        };
+        let seq = self.legacy.borrow_mut().begin_inspect();
         self.push_legacy(ui);
         let store = self.store.clone();
         let expected_dir = dir.clone();
         let spawned = std::thread::Builder::new()
             .name("lanwork-legacy-inspect".to_owned())
             .spawn(move || {
-                let result = BackupCommands::open(store.clone())
-                    .inspect_legacy_todos()
-                    .map_err(|err| err.to_string());
+                let result = catch_panic("检查历史待办", || {
+                    BackupCommands::open(store.clone())
+                        .inspect_legacy_todos()
+                        .map_err(|err| err.to_string())
+                });
                 if let Err(err) = slint::invoke_from_event_loop(move || {
                     with_settings(move |page, ui| {
                         page.finish_legacy_inspect(ui, seq, expected_dir, result);
@@ -92,17 +74,13 @@ impl SettingsPage {
         if let Err(err) = spawned {
             self.store
                 .log_warn(&format!("设置页：无法启动历史待办检查：{err}"));
-            let status = legacy_todo_error_status(LegacyTodoSource::Local, "不能检查历史待办");
-            let mut legacy = self.legacy.borrow_mut();
-            if legacy.seq == seq {
-                legacy.inspecting = false;
-                legacy.can_export = status.can_export;
-                legacy.status = status.short;
-                legacy.detail = status.detail;
-                legacy.is_error = true;
+            if self
+                .legacy
+                .borrow_mut()
+                .fail_inspect_spawn(seq, "不能检查历史待办")
+            {
+                self.push_legacy(ui);
             }
-            drop(legacy);
-            self.push_legacy(ui);
         }
     }
 
@@ -113,62 +91,28 @@ impl SettingsPage {
         dir: PathBuf,
         result: Result<LegacyTodoExportSummary, String>,
     ) {
-        if dir != self.store.data_dir() {
-            return;
-        }
+        let current_dir = self.store.data_dir();
+        if self
+            .legacy
+            .borrow_mut()
+            .finish_inspect(seq, dir, current_dir, result)
         {
-            let mut legacy = self.legacy.borrow_mut();
-            if legacy.seq != seq {
-                return;
-            }
-            legacy.inspecting = false;
-            match result {
-                Ok(summary) => {
-                    let status = legacy_todo_inspect_status(&summary);
-                    legacy.inspected_dir = Some(dir);
-                    legacy.can_export = status.can_export;
-                    legacy.status = status.short;
-                    legacy.detail = status.detail;
-                    legacy.is_error = status.is_error;
-                }
-                Err(message) => {
-                    let status = legacy_todo_error_status(LegacyTodoSource::Local, &message);
-                    legacy.inspected_dir = None;
-                    legacy.can_export = status.can_export;
-                    legacy.status = status.short;
-                    legacy.detail = status.detail;
-                    legacy.is_error = true;
-                }
-            }
+            self.push_legacy(ui);
         }
-        self.push_legacy(ui);
     }
 
     pub(super) fn invalidate_legacy_state(&self, ui: &Panel) {
-        {
-            let mut legacy = self.legacy.borrow_mut();
-            legacy.seq = legacy.seq.wrapping_add(1);
-            legacy.inspected_dir = None;
-            legacy.inspecting = false;
-            legacy.can_export = false;
-            legacy.status.clear();
-            legacy.detail.clear();
-            legacy.is_error = false;
-        }
+        self.legacy.borrow_mut().invalidate();
         self.push_legacy(ui);
         if ui.global::<SettingsPageData>().get_section() == 2 {
-            self.ensure_legacy_inspected(ui);
+            self.request_legacy_inspect(ui);
         }
     }
 
     pub(super) fn export_legacy_todos(&mut self, ui: &Panel) {
-        let allowed = {
-            let legacy = self.legacy.borrow();
-            !self.busy.get()
-                && self.pending_import.borrow().is_none()
-                && !legacy.inspecting
-                && legacy.can_export
-        };
+        let allowed = !self.busy.get()
+            && self.pending_import.borrow().is_none()
+            && self.legacy.borrow().can_export_local();
         if !allowed {
             return;
         }
@@ -192,7 +136,11 @@ impl SettingsPage {
         let spawned = std::thread::Builder::new()
             .name("lanwork-legacy-export".to_owned())
             .spawn(move || {
-                let result = BackupCommands::open(store.clone()).export_legacy_todos(&dest, now_ms);
+                let result = catch_panic("导出历史待办", || {
+                    BackupCommands::open(store.clone())
+                        .export_legacy_todos(&dest, now_ms)
+                        .map_err(|err| err.to_string())
+                });
                 if let Ok(summary) = &result {
                     store.log_info(&format!(
                         "设置页：已只读导出历史待办（清单 {}，待办 {}，隔离 {}，完整 {}）",
@@ -245,8 +193,11 @@ impl SettingsPage {
         let spawned = std::thread::Builder::new()
             .name("lanwork-legacy-zip".to_owned())
             .spawn(move || {
-                let result = BackupCommands::open(store.clone())
-                    .export_legacy_todos_from_package(&package, &dest, now_ms);
+                let result = catch_panic("从旧备份提取历史待办", || {
+                    BackupCommands::open(store.clone())
+                        .export_legacy_todos_from_package(&package, &dest, now_ms)
+                        .map_err(|err| err.to_string())
+                });
                 if let Ok(summary) = &result {
                     store.log_info(&format!(
                         "设置页：已从旧备份提取历史待办（清单 {}，待办 {}，隔离 {}，完整 {}）",
@@ -268,47 +219,26 @@ impl SettingsPage {
     }
 
     fn fail_legacy_start(&self, ui: &Panel, source: LegacyTodoSource, message: &str) {
-        let status = legacy_todo_error_status(source, message);
-        {
-            let mut legacy = self.legacy.borrow_mut();
-            legacy.status = status.short;
-            legacy.detail = status.detail.clone();
-            legacy.is_error = true;
-        }
+        let status = self.legacy.borrow_mut().fail_start(source, message);
+        self.store.log_warn(&format!("设置页：{}", status.detail));
+        // 可读错误与相对路径仅在数据页详情区展示，不在底栏重复同一完整错误。
+        ui.set_error(self.hotkey_error().unwrap_or_default().into());
         self.arm_idle(ui);
-        self.fail(ui, message);
     }
 
     fn finish_legacy_transfer(
         &mut self,
         ui: &Panel,
         source: LegacyTodoSource,
-        result: Result<LegacyTodoExportSummary, LegacyTodoExportError>,
+        result: Result<LegacyTodoExportSummary, String>,
     ) {
         self.busy.set(false);
-        let status = match result {
-            Ok(summary) => {
-                if source == LegacyTodoSource::Local {
-                    self.legacy.borrow_mut().can_export = legacy_todo_has_local_data(&summary);
-                }
-                legacy_todo_export_status(source, &summary)
-            }
-            Err(err) => legacy_todo_error_status(source, &err.to_string()),
-        };
-        let error_bar = status.is_error.then(|| status.detail.clone());
-        {
-            let mut legacy = self.legacy.borrow_mut();
-            legacy.status = status.short;
-            legacy.detail = status.detail;
-            legacy.is_error = status.is_error;
+        let status = self.legacy.borrow_mut().finish_transfer(source, result);
+        if status.is_error {
+            self.store.log_warn(&format!("设置页：{}", status.detail));
         }
-        match error_bar {
-            Some(message) => {
-                self.store.log_warn(&format!("设置页：{message}"));
-                ui.set_error(message.into());
-            }
-            None => ui.set_error(self.hotkey_error().unwrap_or_default().into()),
-        }
+        // 可读错误与相对路径仅在数据页详情区展示，不在底栏重复同一完整错误。
+        ui.set_error(self.hotkey_error().unwrap_or_default().into());
         self.arm_idle(ui);
     }
 }

@@ -24,6 +24,7 @@ pub use legacy_todos::{
 };
 pub use migrate::{MigrateError, MigratePhase, MigrateProgress, migrate_data_dir, progress_text};
 pub use package::{PackageOverview, PackagePreview, overview_text};
-pub(crate) use service::civil_from_days;
 pub use service::{BackupKind, LaunchBackup, ListedBackup};
 pub use tools::{ConfirmationLine, RestoreTool};
+
+pub(crate) use service::civil_from_days;

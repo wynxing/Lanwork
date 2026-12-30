@@ -96,8 +96,11 @@ export global SettingsPageData {
     in property <string> legacy-zip-action: "选择备份 ZIP";
     in property <bool> legacy-zip-enabled: true;
     in property <string> legacy-status: "";
+    in property <string> legacy-zip-status: "不导入、不还原";
+    in property <bool> legacy-zip-error: false;
     in property <string> legacy-detail: "";
     in property <bool> legacy-error: false;
+    in property <bool> legacy-detail-error: false;
     in property <string> version-text: "0.2.0";
     in property <string> update-status;
     in property <bool> update-status-error: false;
@@ -738,8 +741,8 @@ component DataPage inherits Rectangle {
                 x: 120px;
                 width: max(0px, parent.width - 120px - legacy-zip-btn.width - 8px);
                 height: parent.height - 1px;
-                text: "不导入、不还原";
-                color: root.c.secondary;
+                text: SettingsPageData.legacy-zip-status;
+                color: SettingsPageData.legacy-zip-error ? root.c.critical : root.c.secondary;
                 font-size: 13px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -759,7 +762,7 @@ component DataPage inherits Rectangle {
                 y: 6px;
                 width: parent.width;
                 text: SettingsPageData.legacy-detail;
-                color: SettingsPageData.legacy-error ? root.c.critical : root.c.secondary;
+                color: SettingsPageData.legacy-detail-error ? root.c.critical : root.c.secondary;
                 font-size: 12px;
                 wrap: word-wrap;
             }

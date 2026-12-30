@@ -57,7 +57,7 @@ mod catalog;
 mod legacy;
 pub(crate) struct SettingsPage {
     editor: catalog::Editor,
-    legacy: RefCell<legacy::LegacyState>,
+    legacy: RefCell<lanwork_core::panel::LegacyTodoState>,
     commands: ConfigCommands,
     hotkeys: HotkeyControl,
     store: Store,
@@ -171,7 +171,7 @@ impl SettingsPage {
         legacy::wire(ui);
         let page = Self {
             editor: catalog::Editor::default(),
-            legacy: RefCell::new(legacy::LegacyState::default()),
+            legacy: RefCell::new(lanwork_core::panel::LegacyTodoState::default()),
             commands: config,
             hotkeys,
             store,
@@ -210,7 +210,7 @@ impl SettingsPage {
         self.push(ui);
         let section = ui.global::<SettingsPageData>().get_section();
         if section == 2 {
-            self.ensure_legacy_inspected(ui);
+            self.request_legacy_inspect(ui);
         }
         if section == 4 && ui.global::<SettingsPageData>().get_editor() == 0 {
             self.list_programs(ui);
@@ -1084,7 +1084,7 @@ impl SettingsPage {
     /// 离开「常规」时放弃正在录入的热键。分类本身不写入配置。
     fn choose_section(&mut self, ui: &Panel, index: i32) {
         if index == 2 {
-            self.ensure_legacy_inspected(ui);
+            self.request_legacy_inspect(ui);
         }
         if index == 4 {
             self.list_programs(ui);

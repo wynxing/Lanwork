@@ -6,8 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use lanwork_core::panel::{
-    LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL, LegacyTodoSource, legacy_todo_error_status,
-    legacy_todo_export_status, legacy_todo_inspect_status,
+    LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL, LEGACY_TODO_ZIP_IDLE, LegacyTodoSource,
+    LegacyTodoState, legacy_todo_inspect_status,
 };
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -56,7 +56,10 @@ fn open(dark: bool, width: f32, height: f32, scale: f32) -> (Panel, Rc<MinimalSo
     data.set_section(2);
     data.set_data_dir(r"C:\Users\demo\Documents\Lanwork".into());
     data.set_legacy_status(LEGACY_TODO_EMPTY.into());
+    data.set_legacy_zip_status(LEGACY_TODO_ZIP_IDLE.into());
+    data.set_legacy_zip_error(false);
     data.set_legacy_detail(LEGACY_TODO_EMPTY_DETAIL.into());
+    data.set_legacy_detail_error(false);
     data.set_legacy_export_enabled(false);
     data.set_legacy_zip_enabled(true);
     let phys_w = (width * scale).round() as u32;
@@ -301,6 +304,19 @@ fn legacy_todo_buttons_respond_to_keyboard_and_let_escape_bubble() {
     );
 }
 
+fn apply_view(ui: &Panel, state: &LegacyTodoState) {
+    let data = ui.global::<SettingsPageData>();
+    let view = state.view();
+    data.set_legacy_status(view.local_status.into());
+    data.set_legacy_error(view.local_error);
+    data.set_legacy_zip_status(view.zip_status.into());
+    data.set_legacy_zip_error(view.zip_error);
+    data.set_legacy_detail(view.detail.into());
+    data.set_legacy_detail_error(view.detail_error);
+    data.set_legacy_export_enabled(view.can_export);
+    data.set_legacy_zip_enabled(true);
+}
+
 #[test]
 fn legacy_todo_layout_fits_on_normal_narrow_and_hidpi_without_overlap() {
     let cases = [
@@ -324,12 +340,9 @@ fn legacy_todo_layout_fits_on_normal_narrow_and_hidpi_without_overlap() {
         let mut quarantined = rich_summary();
         quarantined.quarantined_files = 2;
         quarantined.complete = false;
-        let status = legacy_todo_export_status(LegacyTodoSource::Local, &quarantined);
-        data.set_legacy_status(status.short.into());
-        data.set_legacy_detail(status.detail.into());
-        data.set_legacy_error(status.is_error);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
+        let mut state = LegacyTodoState::default();
+        state.finish_transfer(LegacyTodoSource::Local, Ok(quarantined));
+        apply_view(&ui, &state);
         pump(&ui, &window);
 
         let scroll = data.get_data_scroll_box();
@@ -359,6 +372,30 @@ fn legacy_todo_layout_fits_on_normal_narrow_and_hidpi_without_overlap() {
 }
 
 #[test]
+fn legacy_todo_ui_separates_local_and_zip_status_properties() {
+    let (ui, window) = open(false, 760.0, 560.0, 1.0);
+    let mut state = LegacyTodoState::default();
+    let dir = std::path::PathBuf::from("data-a");
+    let seq = state.begin_inspect();
+    state.finish_transfer(LegacyTodoSource::Package, Ok(rich_summary()));
+    let mut quarantined = rich_summary();
+    quarantined.quarantined_files = 2;
+    quarantined.complete = false;
+    state.finish_inspect(seq, dir.clone(), &dir, Ok(quarantined));
+    apply_view(&ui, &state);
+    pump(&ui, &window);
+
+    let data = ui.global::<SettingsPageData>();
+    assert_eq!(data.get_legacy_status().as_str(), "含隔离文件（2）");
+    assert!(data.get_legacy_error());
+    assert_eq!(data.get_legacy_zip_status().as_str(), "已提取 12 条");
+    assert!(!data.get_legacy_zip_error());
+    assert!(data.get_legacy_detail().starts_with("已从备份提取："));
+    assert!(!data.get_legacy_detail_error());
+    assert_eq!(ui.get_error().as_str(), "");
+}
+
+#[test]
 #[ignore]
 fn legacy_todo_shots() {
     let dir = std::env::var("LANWORK_211_SHOTS").expect("set LANWORK_211_SHOTS");
@@ -381,7 +418,7 @@ fn legacy_todo_shots() {
         }));
     };
 
-    // 1. 浅色常规窗：有历史待办 + 2 份备份 + 导出成功摘要
+    // 1. 浅色常规窗：有历史待办 + 2 份备份 + 导出成功摘要（无内部术语）
     {
         let (ui, window) = open(false, 760.0, 560.0, 1.0);
         let data = ui.global::<SettingsPageData>();
@@ -393,12 +430,9 @@ fn legacy_todo_shots() {
                 label: "自动 2026-12-29".into(),
             },
         ])));
-        let st = legacy_todo_export_status(LegacyTodoSource::Local, &rich_summary());
-        data.set_legacy_status(st.short.into());
-        data.set_legacy_detail(st.detail.into());
-        data.set_legacy_error(st.is_error);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
+        let mut state = LegacyTodoState::default();
+        state.finish_transfer(LegacyTodoSource::Local, Ok(rich_summary()));
+        apply_view(&ui, &state);
         save_ppm("data-legacy-rich-light", &ui, &window);
     }
 
@@ -408,34 +442,28 @@ fn legacy_todo_shots() {
         save_ppm("data-legacy-empty-dark", &ui, &window);
     }
 
-    // 3. 浅色常规窗：含隔离文件，不伪报完整
+    // 3. 浅色常规窗：含隔离文件，显式标示「导出不完整」
     {
         let (ui, window) = open(false, 760.0, 560.0, 1.0);
-        let data = ui.global::<SettingsPageData>();
         let mut q = rich_summary();
         q.quarantined_files = 2;
         q.complete = false;
-        let st = legacy_todo_export_status(LegacyTodoSource::Local, &q);
-        data.set_legacy_status(st.short.into());
-        data.set_legacy_detail(st.detail.into());
-        data.set_legacy_error(st.is_error);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
+        let mut state = LegacyTodoState::default();
+        state.finish_transfer(LegacyTodoSource::Local, Ok(q));
+        apply_view(&ui, &state);
         save_ppm("data-legacy-quarantine-light", &ui, &window);
     }
 
-    // 4. 深色常规窗：Partial 损坏错误
+    // 4. 深色常规窗：Partial 损坏错误（仅数据页展示可读错误及相对路径，底栏不重复）
     {
         let (ui, window) = open(true, 760.0, 560.0, 1.0);
-        let data = ui.global::<SettingsPageData>();
+        let d = std::path::PathBuf::from("data-a");
         let msg = "部分历史待办数据无法读取，未写出导出文件：todos/broken.json（JSON 格式无效）";
-        let st = legacy_todo_error_status(LegacyTodoSource::Local, msg);
-        data.set_legacy_status(st.short.into());
-        data.set_legacy_detail(st.detail.into());
-        data.set_legacy_error(true);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
-        ui.set_error(msg.into());
+        let mut state = LegacyTodoState::default();
+        let seq = state.begin_inspect();
+        state.finish_inspect(seq, d.clone(), &d, Ok(rich_summary()));
+        state.finish_transfer(LegacyTodoSource::Local, Err(msg.to_owned()));
+        apply_view(&ui, &state);
         save_ppm("data-legacy-error-dark", &ui, &window);
     }
 
@@ -447,28 +475,40 @@ fn legacy_todo_shots() {
         let mut q = rich_summary();
         q.quarantined_files = 1;
         q.complete = false;
-        let st = legacy_todo_export_status(LegacyTodoSource::Local, &q);
-        data.set_legacy_status(st.short.into());
-        data.set_legacy_detail(st.detail.into());
-        data.set_legacy_error(true);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
+        let mut state = LegacyTodoState::default();
+        state.finish_transfer(LegacyTodoSource::Local, Ok(q));
+        apply_view(&ui, &state);
         save_ppm("data-legacy-narrow-light", &ui, &window);
     }
 
-    // 6. 深色高 DPI (1.5x -> 1140x840)
+    // 6. 深色高 DPI (1.5x -> 1140x840)：本地状态与旧备份提取状态分列
     {
         let (ui, window) = open(true, 760.0, 560.0, 1.5);
         let data = ui.global::<SettingsPageData>();
         data.set_backups(ModelRc::new(VecModel::from(vec![SettingsBackup {
             label: "手动 2026-12-29 12:00".into(),
         }])));
-        let st = legacy_todo_export_status(LegacyTodoSource::Package, &rich_summary());
-        data.set_legacy_status(st.short.into());
-        data.set_legacy_detail(st.detail.into());
-        data.set_legacy_error(false);
-        data.set_legacy_export_enabled(true);
-        data.set_legacy_zip_enabled(true);
+        let d = std::path::PathBuf::from("data-a");
+        let mut state = LegacyTodoState::default();
+        let seq = state.begin_inspect();
+        state.finish_transfer(LegacyTodoSource::Package, Ok(rich_summary()));
+        state.finish_inspect(seq, d.clone(), &d, Ok(rich_summary()));
+        apply_view(&ui, &state);
         save_ppm("data-legacy-hidpi-150-dark", &ui, &window);
+    }
+
+    // 7. 浅色常规窗：本地含隔离文件（红色）且迟到检查返回后，旧备份提取成功（正常色）不被覆盖
+    {
+        let (ui, window) = open(false, 760.0, 560.0, 1.0);
+        let d = std::path::PathBuf::from("data-a");
+        let mut q = rich_summary();
+        q.quarantined_files = 2;
+        q.complete = false;
+        let mut state = LegacyTodoState::default();
+        let seq = state.begin_inspect();
+        state.finish_transfer(LegacyTodoSource::Package, Ok(rich_summary()));
+        state.finish_inspect(seq, d.clone(), &d, Ok(q));
+        apply_view(&ui, &state);
+        save_ppm("data-legacy-split-state-light", &ui, &window);
     }
 }
