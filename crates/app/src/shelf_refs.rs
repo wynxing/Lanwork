@@ -18,7 +18,7 @@ use lanwork_core::panel::{ItemSelect, NoteRefStatus, ShelfLine, passed_drag_thre
 use lanwork_core::shell::path_target;
 use lanwork_core::shelves::{IncomingRef, ShelfCommands};
 use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{LogicalPosition, Model, ModelRc, VecModel};
+use slint::{LogicalPosition, Model, VecModel};
 
 use crate::shelf_dnd::{DragOutcome, drag_metrics, drag_out, path_text};
 use crate::{ShelfRefRow, ShelvesPageData};
