@@ -1746,34 +1746,131 @@ end
             .all(|note| { !note.text.contains(token) && !note.text.contains(account) })
     );
     let sent = transport.log.lock().unwrap().clone();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].method, "GET");
-    assert!(sent[0].body.is_empty());
-    assert!(has_header(&sent[0], "anthropic-beta", "oauth-2025-04-20"));
-    assert!(has_header(&sent[0], "User-Agent", "my-tool"));
-    assert!(has_header(
-        &sent[0],
-        "Authorization",
-        &format!("Bearer {token}")
-    ));
-    assert!(has_header(&sent[0], "ChatGPT-Account-Id", account));
-    assert!(!sent[0].url.contains(token));
-    assert!(!sent[0].url.contains(account));
-    let wire = String::from_utf8(crate::http::encode_http(&sent[0]).unwrap()).unwrap();
+    let (get, post_req) = take_multi_requests(&sent).unwrap();
+    assert_eq!(get.method, "GET");
+    assert_eq!(get.url, "https://api.example.com/v1");
+    assert!(get.body.is_empty());
+    assert!(has_header(get, "anthropic-beta", "oauth-2025-04-20"));
+    assert!(has_header(get, "User-Agent", "my-tool"));
+    assert!(has_header(get, "Authorization", &format!("Bearer {token}")));
+    assert!(has_header(get, "ChatGPT-Account-Id", account));
+    assert!(!get.url.contains(token));
+    assert!(!get.url.contains(account));
+    let wire = String::from_utf8(crate::http::encode_http(get).unwrap()).unwrap();
+    assert!(wire.starts_with("GET /v1 HTTP/1.1\r\n"));
     assert_eq!(wire.matches("User-Agent:").count(), 1);
     assert!(wire.contains("User-Agent: my-tool\r\n"));
-    assert_eq!(sent[1].method, "POST");
-    assert_eq!(sent[1].body, br#"{"n":1}"#);
+    assert_eq!(post_req.method, "POST");
+    assert_eq!(post_req.url, "https://api.example.com/v1/usage");
+    assert_eq!(post_req.body, br#"{"n":1}"#);
     assert!(has_header(
-        &sent[1],
+        post_req,
         "Authorization",
         &format!("Bearer {token}")
     ));
-    let post = String::from_utf8(crate::http::encode_http(&sent[1]).unwrap()).unwrap();
+    let post = String::from_utf8(crate::http::encode_http(post_req).unwrap()).unwrap();
     assert!(post.starts_with("POST /v1/usage HTTP/1.1\r\n"));
     assert_eq!(post.matches("Content-Type:").count(), 1);
     assert!(post.contains("Content-Type: application/json\r\n"));
-    assert!(!sent[1].url.contains(token));
+    assert!(!post_req.url.contains(token));
+    assert!(!post_req.url.contains(account));
+}
+
+fn take_exactly_one<'a>(
+    sent: &'a [Outgoing],
+    method: &str,
+    url: &str,
+) -> Result<&'a Outgoing, String> {
+    let mut matched = sent
+        .iter()
+        .filter(|req| req.method == method && req.url == url);
+    let first = matched
+        .next()
+        .ok_or_else(|| format!("缺少请求：{method} {url}"))?;
+    if matched.next().is_some() {
+        return Err(format!("重复请求：{method} {url}"));
+    }
+    Ok(first)
+}
+
+fn take_multi_requests(sent: &[Outgoing]) -> Result<(&Outgoing, &Outgoing), String> {
+    if sent.len() != 2 {
+        return Err(format!("预期 2 笔请求，实际 {} 笔", sent.len()));
+    }
+    let get = take_exactly_one(sent, "GET", "https://api.example.com/v1")?;
+    let post = take_exactly_one(sent, "POST", "https://api.example.com/v1/usage")?;
+    Ok((get, post))
+}
+
+#[test]
+fn multi_request_matcher_handles_order_and_rejects_mismatches() {
+    let make = |method: &str, url: &str, body: &[u8]| Outgoing {
+        method: method.to_string(),
+        url: url.to_string(),
+        headers: Vec::new(),
+        body: body.to_vec(),
+    };
+    let get = make("GET", "https://api.example.com/v1", b"");
+    let post = make("POST", "https://api.example.com/v1/usage", br#"{"n":1}"#);
+
+    // 正序与逆序均精准返回对应请求。
+    let forward = [get.clone(), post.clone()];
+    let (g1, p1) = take_multi_requests(&forward).unwrap();
+    assert_eq!(g1.method, "GET");
+    assert_eq!(g1.url, "https://api.example.com/v1");
+    assert_eq!(p1.method, "POST");
+    assert_eq!(p1.body, br#"{"n":1}"#);
+
+    let reverse = [post.clone(), get.clone()];
+    let (g2, p2) = take_multi_requests(&reverse).unwrap();
+    assert_eq!(g2.method, "GET");
+    assert_eq!(g2.url, "https://api.example.com/v1");
+    assert_eq!(p2.method, "POST");
+    assert_eq!(p2.body, br#"{"n":1}"#);
+
+    // 缺失、重复、额外、错路径、错查询串、错方法与错主机均被拒绝。
+    let invalid_cases = [
+        vec![get.clone()],
+        vec![post.clone()],
+        vec![get.clone(), get.clone()],
+        vec![post.clone(), post.clone()],
+        vec![
+            get.clone(),
+            post.clone(),
+            make("GET", "https://api.example.com/v1/extra", b""),
+        ],
+        vec![get.clone(), get.clone(), post.clone()],
+        vec![
+            make("GET", "https://api.example.com/v1/other", b""),
+            post.clone(),
+        ],
+        vec![
+            get.clone(),
+            make("POST", "https://api.example.com/v1/other", b""),
+        ],
+        vec![
+            make("GET", "https://api.example.com/v1?x=1", b""),
+            post.clone(),
+        ],
+        vec![
+            make("POST", "https://api.example.com/v1", b""),
+            post.clone(),
+        ],
+        vec![
+            get.clone(),
+            make("GET", "https://api.example.com/v1/usage", b""),
+        ],
+        vec![
+            make("GET", "https://other.example.com/v1", b""),
+            post.clone(),
+        ],
+    ];
+    for case in &invalid_cases {
+        assert!(
+            take_multi_requests(case).is_err(),
+            "应拒绝异常请求集合: {case:?}"
+        );
+    }
 }
 
 fn has_header(outgoing: &Outgoing, name: &str, value: &str) -> bool {
