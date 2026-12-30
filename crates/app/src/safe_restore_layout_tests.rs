@@ -225,6 +225,18 @@ fn empty_restore_preview() -> LegacySafeImportPreview {
     }
 }
 
+fn to_import_lines(lines: Vec<lanwork_core::panel::SafeImportLine>) -> ModelRc<ImportLine> {
+    let items: Vec<ImportLine> = lines
+        .into_iter()
+        .map(|l| ImportLine {
+            text: l.text.into(),
+            heading: l.heading,
+            warning: l.warning,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
+}
+
 fn apply_preview(ui: &Panel, preview: &LegacySafeImportPreview) {
     let view = safe_import_preview_view(preview);
     let data = ui.global::<SettingsPageData>();
@@ -233,20 +245,52 @@ fn apply_preview(ui: &Panel, preview: &LegacySafeImportPreview) {
     data.set_import_enabled(true);
     data.set_import_overview(view.overview.into());
     data.set_import_status("".into());
-    data.set_import_result("".into());
+    data.set_import_result_lines(ModelRc::new(VecModel::from(Vec::<ImportLine>::new())));
     data.set_import_result_error(false);
-    let lines: Vec<ImportLine> = view
-        .lines
-        .into_iter()
-        .map(|l| ImportLine {
-            text: l.text.into(),
-            heading: l.heading,
-            warning: l.warning,
-        })
-        .collect();
-    data.set_import_lines(ModelRc::new(VecModel::from(lines)));
+    data.set_import_lines(to_import_lines(view.lines));
     data.set_legacy_export_enabled(false);
     data.set_legacy_zip_enabled(false);
+}
+
+fn apply_result(ui: &Panel, res: lanwork_core::panel::SafeImportResultView) {
+    let data = ui.global::<SettingsPageData>();
+    data.set_import_confirming(false);
+    data.set_import_status(res.short.into());
+    data.set_import_result_lines(to_import_lines(res.lines));
+    data.set_import_result_error(res.is_error);
+}
+
+fn apply_error_result(ui: &Panel, status: &str, message: &str) {
+    let data = ui.global::<SettingsPageData>();
+    data.set_import_confirming(false);
+    data.set_import_status(status.into());
+    data.set_import_result_lines(ModelRc::new(VecModel::from(vec![ImportLine {
+        text: message.into(),
+        heading: false,
+        warning: true,
+    }])));
+    data.set_import_result_error(true);
+}
+
+fn long_path_preview() -> LegacySafeImportPreview {
+    let mut preview = rich_conflict_preview();
+    preview.legacy.conflicts = vec![
+        LegacyFileConflict {
+            file: "todos/archive-2026-project-alpha-very-long-list-name-01.json".into(),
+            kind: LegacyConflictKind::DifferentContent,
+        },
+        LegacyFileConflict {
+            file: "todos/backup-only-historical-sprint-records-2026-q4.json".into(),
+            kind: LegacyConflictKind::PackageOnlyNotApplied,
+        },
+    ];
+    preview.legacy.pre_import_shelf_links_changed_files =
+        vec!["shelves/research-reading-list-and-references-group.json".into()];
+    preview.legacy.uncertain_imported_shelf_todo_link_files =
+        vec!["shelves/shared-team-handoff-checklist-2026-12.json".into()];
+    preview.legacy.quarantined_files =
+        vec!["todos/corrupted-legacy-inbox-snapshot.json.corrupt-1735520000".into()];
+    preview
 }
 
 #[test]
@@ -310,28 +354,43 @@ fn safe_restore_preview_and_result_fit_small_narrow_and_hidpi_without_overlap() 
         assert!(exp_row.shown);
     }
 
-    // 结果区在小窗下不越界、不与行重叠。
-    let (ui, window) = open(false, 634.0, 460.0, 1.0);
-    let data = ui.global::<SettingsPageData>();
-    let data_dir = std::path::Path::new(r"C:\Users\demo\Documents\Lanwork");
-    let outcome = LegacySafeImportOutcome {
-        overview: preview.preview.overview.clone(),
-        rollback_backup: data_dir.join("backups").join("import-1735520000000-1.zip"),
-        legacy: preview.legacy.clone(),
-    };
-    let res = safe_import_result_view(&preview.legacy, &outcome, data_dir, None);
-    data.set_import_confirming(false);
-    data.set_import_status(res.short.into());
-    data.set_import_result(res.detail.into());
-    data.set_import_result_error(res.is_error);
-    pump(&ui, &window);
+    // 结果区在窄窗、长路径、2.0x 高 DPI 下不越界、不与行重叠且限高可滚动。
+    let long_preview = long_path_preview();
+    for (dark, width, height, scale) in [
+        (false, 634.0, 460.0, 1.0),
+        (true, 634.0, 440.0, 1.0),
+        (false, 760.0, 560.0, 2.0),
+    ] {
+        let (ui, window) = open(dark, width, height, scale);
+        let data = ui.global::<SettingsPageData>();
+        let data_dir = std::path::Path::new(r"C:\Users\demo\Documents\Lanwork");
+        let outcome = LegacySafeImportOutcome {
+            overview: long_preview.preview.overview.clone(),
+            rollback_backup: data_dir.join("backups").join("import-1735520000000-12.zip"),
+            legacy: long_preview.legacy.clone(),
+        };
+        let res = safe_import_result_view(&long_preview.legacy, &outcome, data_dir, None);
+        assert!(
+            res.lines
+                .iter()
+                .any(|l| !l.warning && l.text.starts_with("回滚包：backups/import-"))
+        );
+        assert!(res.lines.iter().any(|l| l.warning));
+        apply_result(&ui, res);
+        pump(&ui, &window);
 
-    let scroll = data.get_data_scroll_box();
-    let row = data.get_import_row();
-    let result_box = data.get_import_result_box();
-    assert!(result_box.shown && result_box.h > 0.0);
-    assert!(result_box.x + result_box.w <= scroll.x + scroll.w + 0.5);
-    assert_apart("import_row vs import_result", &row, &result_box);
+        let scroll = data.get_data_scroll_box();
+        let row = data.get_import_row();
+        let result_box = data.get_import_result_box();
+        assert!(result_box.shown && result_box.h > 0.0);
+        assert!(
+            result_box.h <= 176.5,
+            "结果区域应限制高度以便滚动: h={}",
+            result_box.h
+        );
+        assert!(result_box.x + result_box.w <= scroll.x + scroll.w + 0.5);
+        assert_apart("import_row vs import_result", &row, &result_box);
+    }
 }
 
 #[test]
@@ -436,21 +495,14 @@ fn safe_restore_shots() {
             legacy: preview.legacy.clone(),
         };
         let res = safe_import_result_view(&preview.legacy, &outcome, data_dir, None);
-        data.set_import_confirming(false);
-        data.set_import_status(res.short.into());
-        data.set_import_result(res.detail.into());
-        data.set_import_result_error(res.is_error);
+        apply_result(&ui, res);
         save_ppm("restore-result-conflicts-light", &ui, &window);
     }
 
     // 4. 深色常规窗：包被替换失败提示（无绝对路径泄露，回到可重新预览状态）
     {
         let (ui, window) = open(true, 760.0, 560.0, 1.0);
-        let data = ui.global::<SettingsPageData>();
-        data.set_import_confirming(false);
-        data.set_import_status("导入失败".into());
-        data.set_import_result("备份包内容已变化或损坏，请重新预览".into());
-        data.set_import_result_error(true);
+        apply_error_result(&ui, "导入失败", "备份包内容已变化或损坏，请重新预览");
         save_ppm("restore-error-swapped-dark", &ui, &window);
     }
 
@@ -466,7 +518,6 @@ fn safe_restore_shots() {
     // 6. 深色 1.5x 高 DPI：部分未生效告警（磁盘已完成，运行时刷新失败）
     {
         let (ui, window) = open(true, 760.0, 560.0, 1.5);
-        let data = ui.global::<SettingsPageData>();
         let empty = empty_restore_preview();
         let outcome = LegacySafeImportOutcome {
             overview: empty.preview.overview.clone(),
@@ -475,10 +526,7 @@ fn safe_restore_shots() {
         };
         let res =
             safe_import_result_view(&empty.legacy, &outcome, data_dir, Some("热键服务没有应答"));
-        data.set_import_confirming(false);
-        data.set_import_status(res.short.into());
-        data.set_import_result(res.detail.into());
-        data.set_import_result_error(res.is_error);
+        apply_result(&ui, res);
         save_ppm("restore-result-partial-hidpi-dark", &ui, &window);
     }
 
@@ -493,5 +541,19 @@ fn safe_restore_shots() {
         data.set_export_enabled(false);
         data.set_import_action("正在导入".into());
         save_ppm("restore-busy-light", &ui, &window);
+    }
+
+    // 8. 深色窄窗 (634x440)：长相对路径分行结果与可滚动裁剪
+    {
+        let (ui, window) = open(true, 634.0, 440.0, 1.0);
+        let long_preview = long_path_preview();
+        let outcome = LegacySafeImportOutcome {
+            overview: long_preview.preview.overview.clone(),
+            rollback_backup: data_dir.join("backups").join("import-1735520000000-12.zip"),
+            legacy: long_preview.legacy.clone(),
+        };
+        let res = safe_import_result_view(&long_preview.legacy, &outcome, data_dir, None);
+        apply_result(&ui, res);
+        save_ppm("restore-result-longpath-narrow-dark", &ui, &window);
     }
 }

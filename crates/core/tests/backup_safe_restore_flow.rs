@@ -292,13 +292,13 @@ fn conflicts_shelf_links_and_quarantine_surface_before_and_after_confirm() {
         .collect::<Vec<_>>()
         .join("\n");
     for expected in [
-        "将跳过同名不同内容 1 份：todos/inbox.json",
-        "将跳过包内独有未混入 1 份：todos/pkg-only.json",
-        "确认后仍可从备份 ZIP 提取历史待办",
-        "将覆盖 1 个旧收纳分组的待办关联（shelves/s1.json）",
-        "导入后将有 1 条收纳待办关联无对应本机待办",
-        "导入后将有 1 条收纳待办关联来源不确定或内容不同（shelves/s1.json）",
-        "存在 1 份已隔离历史文件（不完整），将原样保留且不读取（todos/broken.json.corrupt-1）",
+        "内容不同，将跳过 1 份：todos/inbox.json",
+        "仅备份中有，将跳过 1 份：todos/pkg-only.json",
+        "确认后可从备份 ZIP 提取历史待办",
+        "将覆盖 1 个旧收纳的待办关联（shelves/s1.json），可从回滚包取回",
+        "导入后有 1 条收纳关联无对应本机待办",
+        "导入后有 1 条收纳关联不确定或内容不同（shelves/s1.json）",
+        "隔离文件 1 份（不完整），将原样保留：todos/broken.json.corrupt-1",
     ] {
         assert!(
             preview_joined.contains(expected),
@@ -319,12 +319,12 @@ fn conflicts_shelf_links_and_quarantine_surface_before_and_after_confirm() {
     assert!(view.result_error);
     for expected in [
         "已保留本机 1 份历史文件",
-        "同名不同内容 1 份：todos/inbox.json",
-        "包内独有未混入 1 份：todos/pkg-only.json",
-        "1 个旧收纳分组的待办关联已由备份覆盖（shelves/s1.json）",
-        "导入收纳含 1 条无对应本机待办的关联",
-        "导入收纳含 1 条来源不确定或内容不同的待办关联（shelves/s1.json）",
-        "存在 1 份已隔离历史文件（不完整），已原样保留且未读取（todos/broken.json.corrupt-1）",
+        "内容不同，已跳过 1 份：todos/inbox.json",
+        "仅备份中有，已跳过 1 份：todos/pkg-only.json",
+        "已覆盖 1 个旧收纳的待办关联（shelves/s1.json），可从回滚包取回",
+        "导入收纳有 1 条关联无对应本机待办",
+        "导入收纳有 1 条关联不确定或内容不同（shelves/s1.json）",
+        "隔离文件 1 份（不完整），已原样保留：todos/broken.json.corrupt-1",
         "回滚包：backups/import-6000.zip",
     ] {
         assert!(
@@ -333,6 +333,31 @@ fn conflicts_shelf_links_and_quarantine_surface_before_and_after_confirm() {
             view.result
         );
     }
+    assert!(
+        view.result_lines
+            .iter()
+            .any(|l| !l.warning && l.text == "已保留本机 1 份历史文件")
+    );
+    assert!(
+        view.result_lines
+            .iter()
+            .any(|l| !l.warning && l.text == "回滚包：backups/import-6000.zip")
+    );
+    assert!(
+        view.result_lines
+            .iter()
+            .any(|l| !l.warning && l.text == "可从备份 ZIP 提取历史待办")
+    );
+    assert!(
+        view.result_lines
+            .iter()
+            .any(|l| l.warning && l.text.starts_with("仅备份中有，已跳过 1 份："))
+    );
+    assert!(
+        view.result_lines
+            .iter()
+            .any(|l| l.warning && l.text.starts_with("隔离文件 1 份（不完整）"))
+    );
     assert!(!view.result.contains(&temp.0.display().to_string()));
     assert!(
         local

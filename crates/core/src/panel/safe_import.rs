@@ -34,10 +34,12 @@ pub struct SafeImportPreviewView {
 }
 
 /// 确认完成或失败后的结果展示（过去时，不含绝对路径）。
+/// `lines` 按「本机保留/恢复与跳过」「收纳与隔离风险」「回滚包相对位置」分行，普通信息 `warning: false`，异常/风险 `warning: true`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeImportResultView {
     pub short: String,
     pub detail: String,
+    pub lines: Vec<SafeImportLine>,
     pub is_error: bool,
 }
 
@@ -98,6 +100,7 @@ pub struct SafeImportView {
     pub lines: Vec<SafeImportLine>,
     pub status: String,
     pub result: String,
+    pub result_lines: Vec<SafeImportLine>,
     pub result_error: bool,
 }
 
@@ -117,6 +120,7 @@ pub struct SafeImportState {
     preview_lines: Vec<SafeImportLine>,
     status: String,
     result: String,
+    result_lines: Vec<SafeImportLine>,
     result_error: bool,
 }
 
@@ -141,6 +145,7 @@ impl SafeImportState {
             lines: self.preview_lines.clone(),
             status: self.status.clone(),
             result: self.result.clone(),
+            result_lines: self.result_lines.clone(),
             result_error: self.result_error,
         }
     }
@@ -157,9 +162,7 @@ impl SafeImportState {
             return false;
         }
         self.clear_pending();
-        self.status = "预览失败".to_owned();
-        self.result = clip_clean(message, MAX_TEXT_CHARS);
-        self.result_error = true;
+        self.set_error_result("预览失败", clip_clean(message, MAX_TEXT_CHARS));
         true
     }
 
@@ -177,9 +180,7 @@ impl SafeImportState {
         }
         if expected_dir.as_path() != current_dir {
             self.clear_pending();
-            self.status = "预览已失效".to_owned();
-            self.result = "数据目录已变化，请重新预览".to_owned();
-            self.result_error = true;
+            self.set_error_result("预览已失效", "数据目录已变化，请重新预览".to_owned());
             return true;
         }
         match result {
@@ -192,15 +193,11 @@ impl SafeImportState {
                 });
                 self.preview_overview = preview_view.overview;
                 self.preview_lines = preview_view.lines;
-                self.status.clear();
-                self.result.clear();
-                self.result_error = false;
+                self.clear_result();
             }
             Err(err) => {
                 self.clear_pending();
-                self.status = "预览失败".to_owned();
-                self.result = err.message;
-                self.result_error = true;
+                self.set_error_result("预览失败", err.message);
             }
         }
         true
@@ -226,9 +223,7 @@ impl SafeImportState {
         if self.seq != seq {
             return false;
         }
-        self.status = "导入失败".to_owned();
-        self.result = clip_clean(message, MAX_TEXT_CHARS);
-        self.result_error = true;
+        self.set_error_result("导入失败", clip_clean(message, MAX_TEXT_CHARS));
         true
     }
 
@@ -273,16 +268,18 @@ impl SafeImportState {
             Ok(outcome) => {
                 if expected_dir.as_path() != current_dir {
                     self.clear_pending();
-                    self.status = "导入结果异常".to_owned();
-                    self.result = "数据目录已变化，无法确认导入结果".to_owned();
-                    self.result_error = true;
+                    self.set_error_result(
+                        "导入结果异常",
+                        "数据目录已变化，无法确认导入结果".to_owned(),
+                    );
                     return SafeImportConfirmOutcome::Applied { invalid: true };
                 }
                 let Some(pending) = self.pending.take() else {
                     self.clear_pending();
-                    self.status = "导入结果异常".to_owned();
-                    self.result = "缺少预览确认凭据，无法确认导入结果".to_owned();
-                    self.result_error = true;
+                    self.set_error_result(
+                        "导入结果异常",
+                        "缺少预览确认凭据，无法确认导入结果".to_owned(),
+                    );
                     return SafeImportConfirmOutcome::Applied { invalid: true };
                 };
                 let expected_report = &pending.confirmation.preview().legacy;
@@ -294,6 +291,7 @@ impl SafeImportState {
                 self.preview_lines.clear();
                 self.status = view.short;
                 self.result = view.detail;
+                self.result_lines = view.lines;
                 self.result_error = view.is_error;
                 SafeImportConfirmOutcome::Applied { invalid }
             }
@@ -301,9 +299,7 @@ impl SafeImportState {
                 if err.stale_preview {
                     self.clear_pending();
                 }
-                self.status = "导入失败".to_owned();
-                self.result = err.message;
-                self.result_error = true;
+                self.set_error_result("导入失败", err.message);
                 SafeImportConfirmOutcome::Rejected {
                     stale_preview: err.stale_preview,
                     local_changed: err.local_changed,
@@ -316,9 +312,7 @@ impl SafeImportState {
     pub fn cancel(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         self.clear_pending();
-        self.status.clear();
-        self.result.clear();
-        self.result_error = false;
+        self.clear_result();
     }
 
     /// 切换数据目录成功后作废全部待确认预览和旧结果，并丢弃进行中的过期回包。
@@ -330,6 +324,24 @@ impl SafeImportState {
         self.pending = None;
         self.preview_overview.clear();
         self.preview_lines.clear();
+    }
+
+    fn clear_result(&mut self) {
+        self.status.clear();
+        self.result.clear();
+        self.result_lines.clear();
+        self.result_error = false;
+    }
+
+    fn set_error_result(&mut self, status: &str, message: String) {
+        self.status = status.to_owned();
+        self.result = message.clone();
+        self.result_lines = vec![SafeImportLine {
+            text: message,
+            heading: false,
+            warning: true,
+        }];
+        self.result_error = true;
     }
 }
 
@@ -396,18 +408,17 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
         LegacyTodoRestoreDisposition::PreservedLocalWithConflicts => {
             lines.push(SafeImportLine {
                 text: format!(
-                    "将保留本机 {} 份历史文件，跳过 {} 份冲突或未混入文件",
-                    report.preserved_local_files.len(),
-                    report.conflicts.len()
+                    "将保留本机 {} 份历史文件",
+                    report.preserved_local_files.len()
                 ),
                 heading: false,
-                warning: true,
+                warning: false,
             });
             let (diff, pkg_only) = split_conflicts(report);
             if !diff.is_empty() {
                 lines.push(SafeImportLine {
                     text: format!(
-                        "将跳过同名不同内容 {} 份：{}",
+                        "内容不同，将跳过 {} 份：{}",
                         diff.len(),
                         format_relative_files(&diff, MAX_LISTED_FILES)
                     ),
@@ -418,7 +429,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
             if !pkg_only.is_empty() {
                 lines.push(SafeImportLine {
                     text: format!(
-                        "将跳过包内独有未混入 {} 份：{}",
+                        "仅备份中有，将跳过 {} 份：{}",
                         pkg_only.len(),
                         format_relative_files(&pkg_only, MAX_LISTED_FILES)
                     ),
@@ -428,13 +439,13 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
             }
             if report.package_has_extractable_todos {
                 lines.push(SafeImportLine {
-                    text: "确认后仍可从备份 ZIP 提取历史待办".to_owned(),
+                    text: "确认后可从备份 ZIP 提取历史待办".to_owned(),
                     heading: false,
                     warning: false,
                 });
             } else {
                 lines.push(SafeImportLine {
-                    text: "包内不含可提取的历史待办 JSON（仅悬浮窗冲突）".to_owned(),
+                    text: "备份不含可提取的历史待办 JSON（仅悬浮窗冲突）".to_owned(),
                     heading: false,
                     warning: true,
                 });
@@ -445,7 +456,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
     if report.pre_import_shelf_links_changed {
         lines.push(SafeImportLine {
             text: format!(
-                "将覆盖 {} 个旧收纳分组的待办关联（{}），可从导入前回滚包取回",
+                "将覆盖 {} 个旧收纳的待办关联（{}），可从回滚包取回",
                 report.pre_import_shelf_links_changed_files.len(),
                 format_relative_files(
                     &report.pre_import_shelf_links_changed_files,
@@ -459,7 +470,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
     if report.orphaned_imported_shelf_todo_links > 0 {
         lines.push(SafeImportLine {
             text: format!(
-                "导入后将有 {} 条收纳待办关联无对应本机待办",
+                "导入后有 {} 条收纳关联无对应本机待办",
                 report.orphaned_imported_shelf_todo_links
             ),
             heading: false,
@@ -469,7 +480,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
     if report.uncertain_imported_shelf_todo_links > 0 {
         lines.push(SafeImportLine {
             text: format!(
-                "导入后将有 {} 条收纳待办关联来源不确定或内容不同（{}）",
+                "导入后有 {} 条收纳关联不确定或内容不同（{}）",
                 report.uncertain_imported_shelf_todo_links,
                 format_relative_files(
                     &report.uncertain_imported_shelf_todo_link_files,
@@ -483,7 +494,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
     if !report.complete || !report.quarantined_files.is_empty() {
         lines.push(SafeImportLine {
             text: format!(
-                "存在 {} 份已隔离历史文件（不完整），将原样保留且不读取（{}）",
+                "隔离文件 {} 份（不完整），将原样保留：{}",
                 report.quarantined_files.len(),
                 format_relative_files(&report.quarantined_files, MAX_LISTED_FILES)
             ),
@@ -498,7 +509,7 @@ pub fn safe_import_preview_view(preview: &LegacySafeImportPreview) -> SafeImport
     }
 }
 
-/// 生成受保护导入/恢复的结果摘要（过去时，含实际回滚包相对路径或文件名）。
+/// 生成受保护导入/恢复的结果摘要（过去时，按保留/跳过、收纳与隔离风险、回滚包相对位置分行）。
 #[must_use]
 pub fn safe_import_result_view(
     expected: &LegacyTodoRestoreReport,
@@ -514,16 +525,26 @@ pub fn safe_import_result_view(
         .map(|s| clip_clean(s.trim(), MAX_TEXT_CHARS))
         .filter(|s| !s.is_empty());
 
-    let mut parts = Vec::new();
+    let mut lines = Vec::new();
+    let push_line = |lines: &mut Vec<SafeImportLine>, text: String, warning: bool| {
+        lines.push(SafeImportLine {
+            text,
+            heading: false,
+            warning,
+        });
+    };
+
+    // 1. 本机保留 / 恢复 / 跳过及原因
     match report.disposition {
         LegacyTodoRestoreDisposition::NoneInEither => {
-            parts.push("无历史待办或悬浮窗".to_owned());
+            push_line(&mut lines, "无历史待办或悬浮窗".to_owned(), false);
         }
         LegacyTodoRestoreDisposition::RestoredFromPackage => {
-            parts.push(format!(
-                "已从备份恢复 {} 份历史文件",
-                report.restored_files.len()
-            ));
+            push_line(
+                &mut lines,
+                format!("已从备份恢复 {} 份历史文件", report.restored_files.len()),
+                false,
+            );
         }
         LegacyTodoRestoreDisposition::PreservedLocal => {
             let mut text = format!(
@@ -536,80 +557,111 @@ pub fn safe_import_result_view(
                     report.unchanged_files.len()
                 ));
             }
-            parts.push(text);
+            push_line(&mut lines, text, false);
         }
         LegacyTodoRestoreDisposition::PreservedLocalWithConflicts => {
-            parts.push(format!(
-                "已保留本机 {} 份历史文件，跳过 {} 份冲突或未混入文件",
-                report.preserved_local_files.len(),
-                report.conflicts.len()
-            ));
+            push_line(
+                &mut lines,
+                format!(
+                    "已保留本机 {} 份历史文件",
+                    report.preserved_local_files.len()
+                ),
+                false,
+            );
             let (diff, pkg_only) = split_conflicts(report);
             if !diff.is_empty() {
-                parts.push(format!(
-                    "同名不同内容 {} 份：{}",
-                    diff.len(),
-                    format_relative_files(&diff, MAX_LISTED_FILES)
-                ));
+                push_line(
+                    &mut lines,
+                    format!(
+                        "内容不同，已跳过 {} 份：{}",
+                        diff.len(),
+                        format_relative_files(&diff, MAX_LISTED_FILES)
+                    ),
+                    true,
+                );
             }
             if !pkg_only.is_empty() {
-                parts.push(format!(
-                    "包内独有未混入 {} 份：{}",
-                    pkg_only.len(),
-                    format_relative_files(&pkg_only, MAX_LISTED_FILES)
-                ));
+                push_line(
+                    &mut lines,
+                    format!(
+                        "仅备份中有，已跳过 {} 份：{}",
+                        pkg_only.len(),
+                        format_relative_files(&pkg_only, MAX_LISTED_FILES)
+                    ),
+                    true,
+                );
             }
             if report.package_has_extractable_todos {
-                parts.push("可从备份 ZIP 提取历史待办".to_owned());
+                push_line(&mut lines, "可从备份 ZIP 提取历史待办".to_owned(), false);
             } else {
-                parts.push("包内不含可提取的历史待办 JSON".to_owned());
+                push_line(&mut lines, "备份不含可提取的历史待办 JSON".to_owned(), true);
             }
         }
     }
 
+    // 2. 收纳与隔离风险
     if report.pre_import_shelf_links_changed {
-        parts.push(format!(
-            "{} 个旧收纳分组的待办关联已由备份覆盖（{}），可从回滚包取回",
-            report.pre_import_shelf_links_changed_files.len(),
-            format_relative_files(
-                &report.pre_import_shelf_links_changed_files,
-                MAX_LISTED_FILES
-            )
-        ));
+        push_line(
+            &mut lines,
+            format!(
+                "已覆盖 {} 个旧收纳的待办关联（{}），可从回滚包取回",
+                report.pre_import_shelf_links_changed_files.len(),
+                format_relative_files(
+                    &report.pre_import_shelf_links_changed_files,
+                    MAX_LISTED_FILES
+                )
+            ),
+            true,
+        );
     }
     if report.orphaned_imported_shelf_todo_links > 0 {
-        parts.push(format!(
-            "导入收纳含 {} 条无对应本机待办的关联",
-            report.orphaned_imported_shelf_todo_links
-        ));
+        push_line(
+            &mut lines,
+            format!(
+                "导入收纳有 {} 条关联无对应本机待办",
+                report.orphaned_imported_shelf_todo_links
+            ),
+            true,
+        );
     }
     if report.uncertain_imported_shelf_todo_links > 0 {
-        parts.push(format!(
-            "导入收纳含 {} 条来源不确定或内容不同的待办关联（{}）",
-            report.uncertain_imported_shelf_todo_links,
-            format_relative_files(
-                &report.uncertain_imported_shelf_todo_link_files,
-                MAX_LISTED_FILES
-            )
-        ));
+        push_line(
+            &mut lines,
+            format!(
+                "导入收纳有 {} 条关联不确定或内容不同（{}）",
+                report.uncertain_imported_shelf_todo_links,
+                format_relative_files(
+                    &report.uncertain_imported_shelf_todo_link_files,
+                    MAX_LISTED_FILES
+                )
+            ),
+            true,
+        );
     }
     if !report.complete || !report.quarantined_files.is_empty() {
-        parts.push(format!(
-            "存在 {} 份已隔离历史文件（不完整），已原样保留且未读取（{}）",
-            report.quarantined_files.len(),
-            format_relative_files(&report.quarantined_files, MAX_LISTED_FILES)
-        ));
+        push_line(
+            &mut lines,
+            format!(
+                "隔离文件 {} 份（不完整），已原样保留：{}",
+                report.quarantined_files.len(),
+                format_relative_files(&report.quarantined_files, MAX_LISTED_FILES)
+            ),
+            true,
+        );
     }
 
+    // 3. 实际回滚包相对位置（普通信息用常规文字色）
     match rollback_rel {
-        Some(rel) => parts.push(format!("回滚包：{rel}")),
-        None => parts.push("回滚包路径异常".to_owned()),
+        Some(rel) => push_line(&mut lines, format!("回滚包：{rel}"), false),
+        None => push_line(&mut lines, "回滚包路径异常".to_owned(), true),
     }
+
+    // 4. 异常与未生效提示
     if report_mismatch {
-        parts.push("恢复结果与预览不一致".to_owned());
+        push_line(&mut lines, "恢复结果与预览不一致".to_owned(), true);
     }
     if let Some(err) = &cleaned_post {
-        parts.push(format!("未生效：{err}"));
+        push_line(&mut lines, format!("未生效：{err}"), true);
     }
 
     let has_incomplete = !report.complete || !report.quarantined_files.is_empty();
@@ -633,9 +685,16 @@ pub fn safe_import_result_view(
         ("导入完成", false)
     };
 
+    let detail = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     SafeImportResultView {
         short: short.to_owned(),
-        detail: parts.join("；"),
+        detail,
+        lines,
         is_error,
     }
 }
@@ -955,19 +1014,30 @@ mod tests {
             .join("\n");
         for expected in [
             "将保留本机 2 份历史文件",
-            "将跳过同名不同内容 1 份：todos/inbox.json",
-            "将跳过包内独有未混入 1 份：todos/work.json",
-            "确认后仍可从备份 ZIP 提取历史待办",
-            "将覆盖 1 个旧收纳分组的待办关联（shelves/a.json）",
-            "导入后将有 2 条收纳待办关联无对应本机待办",
-            "导入后将有 1 条收纳待办关联来源不确定或内容不同（shelves/b.json）",
-            "将原样保留且不读取（todos/bad.corrupt-1）",
+            "内容不同，将跳过 1 份：todos/inbox.json",
+            "仅备份中有，将跳过 1 份：todos/work.json",
+            "确认后可从备份 ZIP 提取历史待办",
+            "将覆盖 1 个旧收纳的待办关联（shelves/a.json），可从回滚包取回",
+            "导入后有 2 条收纳关联无对应本机待办",
+            "导入后有 1 条收纳关联不确定或内容不同（shelves/b.json）",
+            "隔离文件 1 份（不完整），将原样保留：todos/bad.corrupt-1",
         ] {
             assert!(joined.contains(expected), "缺少 {expected}：{joined}");
         }
+        assert!(
+            view.lines
+                .iter()
+                .any(|l| !l.warning && l.text == "将保留本机 2 份历史文件")
+        );
+        assert!(
+            view.lines
+                .iter()
+                .any(|l| !l.warning && l.text == "确认后可从备份 ZIP 提取历史待办")
+        );
         assert!(!joined.contains("已从备份恢复"));
         assert!(!joined.contains("已保留本机"));
         assert!(!joined.contains("清除队列"));
+        assert!(!joined.contains("包内独有未混入"));
     }
 
     #[test]
@@ -1015,7 +1085,7 @@ mod tests {
             preview
                 .lines
                 .iter()
-                .any(|l| l.warning && l.text.contains("不含可提取的历史待办 JSON"))
+                .any(|l| l.warning && l.text.contains("备份不含可提取的历史待办 JSON"))
         );
 
         let data_dir = Path::new(r"C:\Users\private\Lanwork");
@@ -1027,8 +1097,26 @@ mod tests {
         let result = safe_import_result_view(&report, &outcome, data_dir, None);
         assert_eq!(result.short, "已导入（含冲突）");
         assert!(result.is_error);
-        assert!(result.detail.contains("包内不含可提取的历史待办 JSON"));
+        assert!(result.detail.contains("备份不含可提取的历史待办 JSON"));
         assert!(result.detail.contains("回滚包：backups/import-99.zip"));
+        assert!(
+            result
+                .lines
+                .iter()
+                .any(|l| !l.warning && l.text == "已保留本机 1 份历史文件")
+        );
+        assert!(
+            result
+                .lines
+                .iter()
+                .any(|l| !l.warning && l.text == "回滚包：backups/import-99.zip")
+        );
+        assert!(
+            result
+                .lines
+                .iter()
+                .any(|l| l.warning && l.text == "备份不含可提取的历史待办 JSON")
+        );
         assert!(!result.detail.contains(r"C:\Users\private"));
     }
 

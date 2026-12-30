@@ -91,7 +91,7 @@ export global SettingsPageData {
     in property <string> import-overview;
     in property <[ImportLine]> import-lines;
     in property <string> import-status: "";
-    in property <string> import-result: "";
+    in property <[ImportLine]> import-result-lines;
     in property <bool> import-result-error: false;
     in property <bool> import-recovered: false;
     in property <[SettingsBackup]> backups;
@@ -495,7 +495,7 @@ component DataPage inherits Rectangle {
         }
     }
 
-    property <bool> import-result-on: SettingsPageData.import-result != "";
+    property <bool> import-result-on: !SettingsPageData.import-confirming && SettingsPageData.import-result-lines.length > 0;
     changed import-result-on => {
         if !import-result-on {
             SettingsPageData.import-result-box = root.hidden-box();
@@ -676,22 +676,36 @@ component DataPage inherits Rectangle {
             }
         }
 
-        if SettingsPageData.import-result != "": Rectangle {
-            height: import-result-text.preferred-height + 10px;
+        // 按「本机保留/恢复与跳过」「收纳与隔离风险」「回滚包相对位置」分行，普通信息用常规文字色，异常/风险用警示色。
+        if !SettingsPageData.import-confirming && SettingsPageData.import-result-lines.length > 0: import-result-scroll := Flickable {
+            height: min(176px, import-result-col.preferred-height);
+            content-width: self.width;
+            content-height: import-result-col.preferred-height;
 
-            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
             changed geom => {
                 SettingsPageData.import-result-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
             }
 
-            import-result-text := Text {
-                x: 0px;
-                y: 4px;
-                width: parent.width;
-                text: SettingsPageData.import-result;
-                color: SettingsPageData.import-result-error ? root.c.critical : root.c.secondary;
-                font-size: 12px;
-                wrap: word-wrap;
+            import-result-col := VerticalLayout {
+                width: import-result-scroll.width;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 3px;
+
+                for line in SettingsPageData.import-result-lines: Rectangle {
+                    height: res-line-text.preferred-height;
+
+                    res-line-text := Text {
+                        x: 0px;
+                        width: parent.width;
+                        text: line.text;
+                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
+                        font-size: line.heading ? 13px : 12px;
+                        font-weight: line.heading ? 600 : 400;
+                        wrap: word-wrap;
+                    }
+                }
             }
         }
 

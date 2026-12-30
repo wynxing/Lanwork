@@ -575,7 +575,16 @@ impl SettingsPage {
         data.set_import_confirming(import_view.confirming);
         data.set_import_overview(import_view.overview.into());
         data.set_import_status(import_view.status.into());
-        data.set_import_result(import_view.result.into());
+        let result_lines: Vec<ImportLine> = import_view
+            .result_lines
+            .iter()
+            .map(|line| ImportLine {
+                text: line.text.as_str().into(),
+                heading: line.heading,
+                warning: line.warning,
+            })
+            .collect();
+        data.set_import_result_lines(ModelRc::new(VecModel::from(result_lines)));
         data.set_import_result_error(import_view.result_error);
         let lines: Vec<ImportLine> = import_view
             .lines
