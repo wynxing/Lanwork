@@ -912,18 +912,14 @@ impl SettingsPage {
             Some(post_errors.join("\n"))
         };
         let category = result.as_ref().err().map(|err| err.category);
-        let rollback_label = result
-            .as_ref()
-            .ok()
-            .map(|outcome| &outcome.rollback_backup)
-            .or_else(|| {
-                result
-                    .as_ref()
-                    .err()
-                    .and_then(|err| err.applied_after_write.as_ref())
-                    .map(|outcome| &outcome.rollback_backup)
-            })
-            .and_then(|path| rollback_display_path(path, &current_dir));
+        let rollback_label = match &result {
+            Ok(outcome) => Some(&outcome.rollback_backup),
+            Err(err) => err
+                .applied_after_write
+                .as_deref()
+                .map(|outcome| &outcome.rollback_backup),
+        }
+        .and_then(|path| rollback_display_path(path, &current_dir));
         let outcome = self.safe_import.borrow_mut().finish_confirm(
             seq,
             expected_dir,

@@ -51,7 +51,7 @@ pub struct SafeImportError {
     pub stale_preview: bool,
     pub local_changed: bool,
     /// 若磁盘替换已完成但内存重载失败，携带实际 `rollback_backup` 与恢复报告。
-    pub applied_after_write: Option<LegacySafeImportOutcome>,
+    pub applied_after_write: Option<Box<LegacySafeImportOutcome>>,
 }
 
 impl SafeImportError {
@@ -63,7 +63,7 @@ impl SafeImportError {
             BackupError::Rejected(msg) if msg.contains("本地历史待办状态已变化")
         );
         let applied_after_write = match err {
-            BackupError::ReloadAfterImport { outcome, .. } => Some((**outcome).clone()),
+            BackupError::ReloadAfterImport { outcome, .. } => Some(outcome.clone()),
             _ => None,
         };
         Self {
@@ -285,7 +285,7 @@ impl SafeImportState {
                     return self.finish_applied(
                         expected_dir,
                         current_dir,
-                        applied,
+                        *applied,
                         Some(&combined_post),
                     );
                 }
@@ -1483,6 +1483,7 @@ mod tests {
         assert_eq!(safe_import_error_category(&reload_err), "导入后重载失败");
         let ui_err = SafeImportError::from_backup_error(&reload_err, &dir_a);
         assert!(ui_err.applied_after_write.is_some());
+        assert!(std::mem::size_of::<SafeImportError>() <= 128);
         assert_eq!(ui_err.message, "加载失败");
         assert!(!ui_err.message.contains("secret.json"));
 
