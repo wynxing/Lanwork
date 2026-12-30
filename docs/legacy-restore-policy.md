@@ -1,0 +1,49 @@
+# 退役后历史待办导入/恢复兼容策略（#211）
+
+本文说明待办退役后应用层可选用的历史待办保护恢复路径（无界面前置改动）。本改动不移除现有待办功能，不改变现有 `BackupCommands::import` 的整库替换语义，也不修改产品规格、设置界面或 `#219` 测量路径。
+
+## 接口与共存策略
+
+- 现有入口 `BackupCommands::import(&self, package, now_ms)` 保持整库替换语义不变，继续兼容现有调用方。
+- 新增可选入口（与现有 `import` 共用内部 `apply` 与 `import_holding` 实现）：
+  - `BackupCommands::inspect_preserving_legacy_todos(&self, package) -> Result<LegacySafeImportPreview, BackupError>`：只读预览，不写盘、不创建备份。
+  - `BackupCommands::import_preserving_legacy_todos(&self, package, now_ms) -> Result<LegacySafeImportOutcome, BackupError>`：执行受保护恢复，返回 `overview`、`rollback_backup`（`backups/import-<now_ms>.zip` 路径）和 `LegacyTodoRestoreReport`。
+  - `restore_report_text(&LegacyTodoRestoreReport) -> String`：供界面或调用方直接展示的结果摘要。
+- `todos/*.json` 和 `todo-float.json` 继续保留在常规备份与导出白名单中。
+
+## 恢复规则（写入与删除两个分支）
+
+以下规则按「本地历史快照是否为空」判定，覆盖 `todos/*.json`、`todo-float.json` 以及对应既有隔离文件（`todos/*.corrupt-*`、`todo-float.json.corrupt-*`）：
+
+| 本地状态 | 包内状态 | 写入分支 | 删除分支 | `disposition` |
+| :--- | :--- | :--- | :--- | :--- |
+| 空 | 无 | 不适用 | 不适用 | `NoneInEither` |
+| 空 | 有（含零条目清单或 `todo-float.json`） | 原字节恢复 `todos/*.json` 与 `todo-float.json`（保留未知字段） | 无本地旧文件 | `RestoredFromPackage` |
+| 非空 | 无 | 跳过 | 保留全部本地 `todos/*.json` 与 `todo-float.json`，不删除 | `PreservedLocal` |
+| 非空 | 有（同名同字节） | 跳过（记入 `unchanged_files`） | 保留全部本地旧文件 | `PreservedLocal` |
+| 非空 | 有（同名不同字节 / 包内独有） | 跳过，不覆盖、不混入（记入 `conflicts`） | 保留全部本地旧文件 | `PreservedLocalWithConflicts` |
+
+补充说明：
+
+- **零待办清单**：只要 `todos/inbox.json` 文件存在（即使 `items` 为空），本地即视为非空，避免用包内非空清单静默覆盖本地已清空的清单。
+- **仅存在 `todo-float.json`**：同样视为本地非空，不会被空包删除、不会被同名包覆盖，也不会把包内 `todos/*.json` 混入本机。
+- **冲突与直接提取途径**：`PreservedLocalWithConflicts` 明确区分 `LegacyConflictKind::DifferentContent`（同名不同字节）和 `LegacyConflictKind::PackageOnlyNotApplied`（包内独有未混入），且 `package_has_extractable_todos` 为真。用户或应用层可直接调用现有 `BackupCommands::export_legacy_todos_from_package(package, dest, now_ms)` 从 ZIP 只读提取历史待办，无需覆盖当前数据目录。
+
+## 收纳关联与便签策略
+
+- 便签（`notes/*.json`）与收纳（`shelves/*.json`）仍按确认范围从导入包原字节恢复，保留旧版单条 `todoId`、`todoIds`、`noteIds` 及未知字段。
+- **不做自动重绑**：不会把导入前的旧 `todoId`/`todoIds` 强行拼接或改写到导入后的收纳分组上，避免因分组改名、删改或重新编排导致错误绑定。
+- **导入前原始关联可取回**：`import_holding` 仍在替换前通过 `collect_raw` 生成精确原始字节回滚包 `backups/import-<now_ms>.zip`（在结果 `rollback_backup` 中返回）。导入前的原始 `todos/`、`todo-float.json`、`shelves/`（含旧 `todoId` 原字段）均可从该回滚包中取回，并可通过 `export_legacy_todos_from_package(&rollback_backup, dest, now_ms)` 只读提取。
+- 报告显式记录 `pre_import_shelves_with_todo_links`、`pre_import_shelf_links_changed`、`pre_import_shelf_links_changed_files` 与 `orphaned_imported_shelf_todo_links`（导入收纳中指向最终本机待办集合里不存在 ID 的关联数）。
+
+## 坏历史、隔离文件与 `import.pending` 回滚
+
+- **坏历史严格拒绝**：在写入 `import.pending` 或修改任何磁盘文件前，对本机与包内的 `todos/*.json`、`todo-float.json`、`shelves/*.json` 与本机 `todo-purge-pending.json` 进行严格审计。遇到语法错误、非对象、不支持的 `schemaVersion`、非法待办文件名、非 UTF-8 文件名、`items`/`completed`/`deletedAt`/`todoId`/`todoIds`/`ids` 类型异常或读取失败时，直接返回 `BackupError`，不跳过、不改写、不报告为完整/清空/隔离。
+- **既有隔离文件**：`todos/*.corrupt-*` 与 `todo-float.json.corrupt-*` 保持原样、不读取、不删除，并使本地视为非空、`complete` 为 `false`，防止静默伪装为完整历史或空库。
+- **`import.pending` 精确回滚不变**：导入期间写盘失败或启动恢复 `import.pending` 时，仍走 `ApplyMode::ExactRollback`，按 `backups/import-<now_ms>.zip` 的原字节恢复并清除新增文件，不清除密钥。
+
+## 验证范围与边界
+
+- 本 PR 仅修改 `crates/core/src/backup`、新增对应集成测试及本文档。
+- 未改动 `crates/app` 设置页/导出界面、`docs/product.md`、待办行为及 `#219` 测量脚本。
+- 验证在 Linux 环境通过 Rust 单测与集成测试（以及外部 `lanwork-211-upgrade-tests` 验收副本切换到新入口）完成；未涉及 Windows 外壳与 Toast 实机交互。

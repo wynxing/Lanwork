@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use super::error::BackupError;
 use super::legacy_todos::{LegacyTodoExportError, LegacyTodoExportSummary};
 use super::package::{PackageOverview, PackagePreview};
-use super::service::{BackupService, LaunchBackup, ListedBackup};
+use super::service::{
+    BackupService, LaunchBackup, LegacySafeImportOutcome, LegacySafeImportPreview, ListedBackup,
+};
 use crate::capture::CivilDate;
 use crate::storage::{BootHooks, Store};
 
@@ -56,6 +58,23 @@ impl BackupCommands {
     /// 确认后的导入。结束后重载已打开的服务内存，再发布变更。
     pub fn import(&self, package: &Path, now_ms: i64) -> Result<PackageOverview, BackupError> {
         self.service.import(package, now_ms)
+    }
+
+    /// 退役后导入/恢复路径的只读预览。检查包内容与历史待办保留策略结果，不写盘。
+    pub fn inspect_preserving_legacy_todos(
+        &self,
+        package: &Path,
+    ) -> Result<LegacySafeImportPreview, BackupError> {
+        self.service.inspect_preserving_legacy_todos(package)
+    }
+
+    /// 待办退役后可选用的保护导入/恢复路径（保留现有 [`Self::import`] 的整库替换语义）。
+    pub fn import_preserving_legacy_todos(
+        &self,
+        package: &Path,
+        now_ms: i64,
+    ) -> Result<LegacySafeImportOutcome, BackupError> {
+        self.service.import_preserving_legacy_todos(package, now_ms)
     }
 
     /// 只读检查本地历史待办、收纳待办关联、待解除记录与隔离文件，不写盘、不改数据。

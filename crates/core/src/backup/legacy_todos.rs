@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use super::error::BackupError;
 use super::package::{self, Kind};
 use super::service::{BackupService, read_zip};
+use super::zipstore::StoredFile;
 use crate::storage::{self, Store};
 use crate::todos::PURGE_PENDING_FILE;
 
@@ -927,7 +928,11 @@ impl Collector {
         });
     }
 
-    fn finish(mut self, source_kind: &'static str, exported_at: i64) -> LegacyTodoExportDocument {
+    pub(crate) fn finish(
+        mut self,
+        source_kind: &'static str,
+        exported_at: i64,
+    ) -> LegacyTodoExportDocument {
         self.lists.sort_by(|left, right| {
             value_order(&left.order)
                 .cmp(&value_order(&right.order))
@@ -1117,6 +1122,272 @@ fn export_item(mut obj: Map<String, Value>) -> Result<ExportedItem, &'static str
 
 fn is_schema_one(value: &Value) -> bool {
     value.as_u64() == Some(1)
+}
+
+pub(crate) struct ShelfLinkSnapshot {
+    pub todo_ids: Vec<String>,
+    pub legacy_todo_id: Option<Value>,
+}
+
+/// 供退役后恢复保护路径复用的严格审计快照（不改盘、不隔离、不跳过坏历史）。
+pub(crate) struct LegacyAudit {
+    /// 合法 `todos/*.json` 与 `todo-float.json` 的相对路径及原字节。
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// 所有 `todos/*.json` 内出现过的条目 `id`。
+    pub todo_ids: BTreeSet<String>,
+    pub item_count: usize,
+    /// `shelves/<id>.json` 中带 `todoId`/`todoIds` 的关联快照。
+    pub shelf_links: BTreeMap<String, ShelfLinkSnapshot>,
+    pub pending_purge_queue_count: usize,
+    pub quarantined_files: Vec<String>,
+    pub unreadable_files: Vec<UnreadableFile>,
+}
+
+impl LegacyAudit {
+    pub(crate) fn has_legacy_files(&self) -> bool {
+        !self.files.is_empty()
+            || self.quarantined_files.iter().any(|name| {
+                name.starts_with("todos/") || name.starts_with("todo-float.json.corrupt-")
+            })
+    }
+
+    pub(crate) fn ensure_valid(&self, from_package: bool) -> Result<(), BackupError> {
+        let Some(first) = self.unreadable_files.first() else {
+            return Ok(());
+        };
+        let message = if from_package {
+            "压缩包中的历史待办数据损坏或无法读取"
+        } else {
+            "历史待办数据损坏或无法读取"
+        };
+        Err(BackupError::entry(&first.file, message))
+    }
+}
+
+pub(crate) fn audit_local_legacy(store: &Store) -> LegacyAudit {
+    let data_dir = store.data_dir();
+    let mut collector = Collector::default();
+    let mut files = BTreeMap::new();
+
+    // 扫描 `todos/`：保留 `*.corrupt-*` 计数，拒绝非 UTF-8、非法文件名及损坏 JSON。
+    let todos_dir = data_dir.join("todos");
+    if storage::fs_exists(&todos_dir) {
+        match storage::fs_read_dir(&todos_dir) {
+            Ok(entries) => {
+                let mut todo_entries = Vec::new();
+                for entry in entries {
+                    if !entry.is_file {
+                        continue;
+                    }
+                    let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                        collector.unreadable_files.push(UnreadableFile {
+                            file: "todos/<非UTF-8文件名>".to_owned(),
+                            reason: "文件名不是有效 UTF-8".to_owned(),
+                        });
+                        continue;
+                    };
+                    let rel = format!("todos/{name}");
+                    if name.contains(".corrupt-") {
+                        collector.quarantined_files.push(rel);
+                        continue;
+                    }
+                    if !name.ends_with(".json") {
+                        continue;
+                    }
+                    if !matches!(package::classify(&rel), Ok(Kind::Todo)) {
+                        collector.unreadable_files.push(UnreadableFile {
+                            file: rel,
+                            reason: "待办清单文件名无效".to_owned(),
+                        });
+                        continue;
+                    }
+                    todo_entries.push((
+                        rel,
+                        name.strip_suffix(".json").unwrap_or(name).to_owned(),
+                        entry.path,
+                    ));
+                }
+                todo_entries.sort_by(|left, right| left.0.cmp(&right.0));
+                for (rel, file_id, path) in todo_entries {
+                    match storage::fs_read(&path) {
+                        Ok(bytes) => {
+                            if let Err(err) = package::check_document(&bytes) {
+                                collector.unreadable_files.push(UnreadableFile {
+                                    file: rel,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                            collector.ingest_todo_bytes(&rel, &file_id, &bytes);
+                            files.insert(rel, bytes);
+                        }
+                        Err(_) => collector.unreadable_files.push(UnreadableFile {
+                            file: rel,
+                            reason: "无法读取文件".to_owned(),
+                        }),
+                    }
+                }
+            }
+            Err(_) => collector.unreadable_files.push(UnreadableFile {
+                file: "todos".to_owned(),
+                reason: "无法读取目录".to_owned(),
+            }),
+        }
+    }
+
+    // 扫描数据目录根下的 `todo-float.json` 及 `todo-float.json.corrupt-*`。
+    if storage::fs_exists(&data_dir) {
+        match storage::fs_read_dir(&data_dir) {
+            Ok(entries) => {
+                let mut root_quarantined = Vec::new();
+                for entry in entries {
+                    if !entry.is_file {
+                        continue;
+                    }
+                    let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with("todo-float.json.corrupt-") {
+                        root_quarantined.push(name.to_owned());
+                    }
+                }
+                root_quarantined.sort();
+                collector.quarantined_files.extend(root_quarantined);
+            }
+            Err(_) => collector.unreadable_files.push(UnreadableFile {
+                file: "todo-float.json".to_owned(),
+                reason: "无法读取数据目录".to_owned(),
+            }),
+        }
+    }
+
+    let float_path = data_dir.join("todo-float.json");
+    if storage::fs_exists(&float_path) {
+        match storage::fs_read(&float_path) {
+            Ok(bytes) => {
+                if let Err(err) = package::check_document(&bytes) {
+                    collector.unreadable_files.push(UnreadableFile {
+                        file: "todo-float.json".to_owned(),
+                        reason: err.to_string(),
+                    });
+                } else {
+                    files.insert("todo-float.json".to_owned(), bytes);
+                }
+            }
+            Err(_) => collector.unreadable_files.push(UnreadableFile {
+                file: "todo-float.json".to_owned(),
+                reason: "无法读取文件".to_owned(),
+            }),
+        }
+    }
+
+    let shelves_dir = data_dir.join("shelves");
+    read_shelf_dir(&shelves_dir, &mut collector);
+    // `read_shelf_dir` 对导出保留不支持的 `schemaVersion`，但恢复路径必须与 `collect_raw`
+    // 保持一致，在预览与写盘前拒绝。
+    if storage::fs_exists(&shelves_dir)
+        && let Ok(entries) = storage::fs_read_dir(&shelves_dir)
+    {
+        for entry in entries {
+            if !entry.is_file {
+                continue;
+            }
+            let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.contains(".corrupt-") || !name.ends_with(".json") {
+                continue;
+            }
+            let rel = format!("shelves/{name}");
+            if let Ok(bytes) = storage::fs_read(&entry.path)
+                && let Err(err) = package::check_document(&bytes)
+            {
+                collector.unreadable_files.push(UnreadableFile {
+                    file: rel,
+                    reason: err.to_string(),
+                });
+            }
+        }
+    }
+    read_purge_pending(&data_dir.join(PURGE_PENDING_FILE), &mut collector);
+
+    finish_audit(collector, files)
+}
+
+pub(crate) fn audit_package_legacy(files: &[StoredFile]) -> LegacyAudit {
+    let mut collector = Collector::default();
+    let mut legacy_files = BTreeMap::new();
+    for file in files {
+        match package::classify(&file.name) {
+            Ok(Kind::Todo) => {
+                if let Err(err) = package::check_document(&file.bytes) {
+                    collector.unreadable_files.push(UnreadableFile {
+                        file: file.name.clone(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+                let file_id = file_id_from_rel(&file.name);
+                collector.ingest_todo_bytes(&file.name, &file_id, &file.bytes);
+                legacy_files.insert(file.name.clone(), file.bytes.clone());
+            }
+            Ok(Kind::TodoFloat) => {
+                if let Err(err) = package::check_document(&file.bytes) {
+                    collector.unreadable_files.push(UnreadableFile {
+                        file: file.name.clone(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+                legacy_files.insert(file.name.clone(), file.bytes.clone());
+            }
+            Ok(Kind::Shelf) => {
+                let shelf_id = file_id_from_rel(&file.name);
+                collector.ingest_shelf_bytes(&file.name, &shelf_id, &file.bytes);
+            }
+            _ => {}
+        }
+    }
+    finish_audit(collector, legacy_files)
+}
+
+fn finish_audit(mut collector: Collector, files: BTreeMap<String, Vec<u8>>) -> LegacyAudit {
+    collector.quarantined_files.sort();
+    collector
+        .unreadable_files
+        .sort_by(|left, right| left.file.cmp(&right.file));
+    let mut todo_ids = BTreeSet::new();
+    let mut item_count = 0usize;
+    for list in &collector.lists {
+        for item in &list.items {
+            item_count += 1;
+            if let Some(Value::String(ref id)) = item.id {
+                todo_ids.insert(id.clone());
+            }
+        }
+    }
+    let shelf_links = collector
+        .shelf_links
+        .into_iter()
+        .map(|link| {
+            (
+                link.file,
+                ShelfLinkSnapshot {
+                    todo_ids: link.todo_ids,
+                    legacy_todo_id: link.legacy_todo_id,
+                },
+            )
+        })
+        .collect();
+    LegacyAudit {
+        files,
+        todo_ids,
+        item_count,
+        shelf_links,
+        pending_purge_queue_count: collector.pending_purge_queue_count,
+        quarantined_files: collector.quarantined_files,
+        unreadable_files: collector.unreadable_files,
+    }
 }
 
 fn value_order(value: &Option<Value>) -> (u8, i64) {
