@@ -4,7 +4,7 @@
 //! 技术验证「工具宿主」已通过，见 `docs/roadmap.md`。
 //! 凭据管理器界面待用户用 `lanwork --toolhost-cred` 确认。
 //!
-//! 这个 crate 不打开数据目录，也不读写 MayDolist。待办、安静时段和密钥库由调用方注入。
+//! 这个 crate 不打开数据目录，也不读写 MayDolist。安静时段和密钥库由调用方注入；历史待办接口已停用。
 //! 内存和 CPU 的数字上限仍待定。
 
 mod guide;
@@ -21,7 +21,7 @@ pub mod probe;
 
 pub use guide::{quota, write_example};
 pub use host::{
-    Notice, Notification, Options, Session, StoragePersist, TodoComplete, TodoItem, WidgetView,
+    Notice, Notification, Options, Session, StoragePersist, TODO_API_RETIRED, WidgetView,
     WidgetViewKind,
 };
 pub use http::{

@@ -12,11 +12,10 @@ use std::time::{Duration, Instant};
 
 use lanwork_core::config::{ConfigCommands, is_quiet_now, parse_clock};
 use lanwork_core::panel::{
-    INVALID_PACKAGE, UNAUTHORIZED, format_date, read_tool_storage, tool_dir, tool_source,
-    write_tool_storage,
+    INVALID_PACKAGE, UNAUTHORIZED, read_tool_storage, tool_dir, tool_source, write_tool_storage,
 };
 use lanwork_core::storage::Store;
-use lanwork_core::todos::{TodoCommands, TodoError};
+use lanwork_core::todos::TodoCommands;
 use lanwork_toolhost::{
     ProductCredentialStore, RustlsTransport, Session, WidgetViewKind, decode_grant,
 };
@@ -28,7 +27,6 @@ use crate::{FloatShell, ToolRow};
 #[derive(Clone)]
 struct Services {
     store: Store,
-    todos: TodoCommands,
     config: ConfigCommands,
 }
 
@@ -37,7 +35,6 @@ struct Running {
     timer: slint::Timer,
     http: slint::Timer,
     last: Instant,
-    todos: TodoCommands,
     config: ConfigCommands,
     store: Store,
     ui: FloatShell,
@@ -48,13 +45,10 @@ thread_local! {
     static RUNNING: RefCell<HashMap<String, Running>> = RefCell::new(HashMap::new());
 }
 
-pub(crate) fn install(store: Store, todos: TodoCommands, config: ConfigCommands) {
+/// 保留 `_todos` 参数以兼容现有 `float_shell::install` 调用；不再持有或读取待办。
+pub(crate) fn install(store: Store, _todos: TodoCommands, config: ConfigCommands) {
     SERVICES.with(|slot| {
-        *slot.borrow_mut() = Some(Services {
-            store,
-            todos,
-            config,
-        });
+        *slot.borrow_mut() = Some(Services { store, config });
     });
 }
 
@@ -127,19 +121,11 @@ pub(crate) fn attach(id: &str, ui: FloatShell) {
         }
     };
 
-    let todos = services.todos.clone();
-    let complete = Rc::new(move |item_id: &str| match todos.complete_item(item_id) {
-        Ok(()) | Err(TodoError::AlreadyComplete) => Ok(()),
-        Err(err) => Err(err.script_complete_message()),
-    });
-
     let mut options = lanwork_toolhost::Options {
-        todos: host_todos(&services.todos),
         quiet: quiet_now(&services.config),
         store: Rc::new(RefCell::new(ProductCredentialStore)),
         storage,
         persist_storage: persist,
-        complete_todo: Some(complete),
         data_dir: Some(services.store.data_dir()),
         wait_for_http: false,
         ..lanwork_toolhost::Options::default()
@@ -179,7 +165,6 @@ pub(crate) fn attach(id: &str, ui: FloatShell) {
                 timer,
                 http: slint::Timer::default(),
                 last: Instant::now(),
-                todos: services.todos,
                 config: services.config,
                 store: services.store,
                 ui,
@@ -240,25 +225,8 @@ pub(crate) fn click(id: &str, row: &str) {
     arm_http(id);
 }
 
-pub(crate) fn on_todos_changed() {
-    let ids: Vec<String> = RUNNING.with(|slot| slot.borrow().keys().cloned().collect());
-    for id in ids {
-        RUNNING.with(|slot| {
-            let map = slot.borrow();
-            let Some(running) = map.get(&id) else {
-                return;
-            };
-            running.session.set_todos(host_todos(&running.todos));
-            running.session.set_quiet(quiet_now(&running.config));
-            running.session.todos_changed();
-            running.session.poll_http();
-            paint(&running.ui, &running.session);
-            log_http(&running.store, &running.session);
-            flush_notes(&running.session, quiet_now(&running.config), &running.store);
-        });
-        arm_http(&id);
-    }
-}
+/// 待办接口已停用：保留空实现以兼容现有 `float_shell::on_todos_changed` / `host.rs` 调用。
+pub(crate) fn on_todos_changed() {}
 
 fn tick(id: &str) {
     RUNNING.with(|slot| {
@@ -269,7 +237,6 @@ fn tick(id: &str) {
         let elapsed = running.last.elapsed().as_secs_f64().clamp(0.0, 2.0);
         let quiet = quiet_now(&running.config);
         running.session.set_quiet(quiet);
-        running.session.set_todos(host_todos(&running.todos));
         running.session.advance(elapsed);
         running.session.poll_http();
         paint(&running.ui, &running.session);
@@ -399,29 +366,6 @@ fn flush_notes(session: &Session, quiet: bool, store: &Store) {
     if let Err(err) = toast::show_lines(&title, &lines) {
         store.log_warn(&format!("工具通知没有弹出：{err}"));
     }
-}
-
-fn host_todos(todos: &TodoCommands) -> Vec<lanwork_toolhost::TodoItem> {
-    let Ok(lists) = todos.lists() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for list in lists {
-        for item in list.items {
-            let trashed = item.in_trash();
-            out.push(lanwork_toolhost::TodoItem {
-                id: item.id,
-                list_id: list.id.clone(),
-                title: item.title,
-                completed: item.completed,
-                due: item.due.map(format_date),
-                current: item.current,
-                trashed,
-                conflict: false,
-            });
-        }
-    }
-    out
 }
 
 fn quiet_now(config: &ConfigCommands) -> bool {

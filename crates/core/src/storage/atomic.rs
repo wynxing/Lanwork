@@ -19,6 +19,7 @@ thread_local! {
 ///
 /// 只影响当前线程。外部写入用它在向前落盘前再看一次未写盘的修改。
 /// 回滚和修复用 [`without_before_replace`]，这段时间不调用钩子。
+#[cfg(test)]
 pub(crate) fn set_before_replace(hook: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
     BEFORE_REPLACE.with(|slot| *slot.borrow_mut() = hook);
 }

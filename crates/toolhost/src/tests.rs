@@ -2390,3 +2390,165 @@ end
     assert_eq!(requeued[0].title, "再次安静");
     assert_eq!(requeued[0].body, "第四条");
 }
+
+#[test]
+fn legacy_todo_services_coexist_with_new_tools_and_never_succeed() {
+    let legacy_dir = Scratch::new("legacy-todo");
+    let legacy_manifest = tool(
+        "example.legacy-todo",
+        "\"todo.read\", \"todo.complete\", \"timer\", \"notify\", \"storage\"",
+        "",
+        &text_widgets(&["list_err", "complete_err", "stored", "tick"]),
+    );
+    let legacy_script = r#"
+function on_load()
+  local items, list_err = todo.list()
+  ui.text("list_err", (items == nil and "nil:" or "val:") .. (list_err or ""))
+  local ok, complete_err = todo.complete("todo-1")
+  ui.text("complete_err", (ok == nil and "nil:" or "val:") .. (complete_err or ""))
+  local saved = storage.set("k", "v")
+  ui.text("stored", saved and (storage.get("k") or "") or "fail")
+  notify.send("旧工具", "安静时段也照常生效")
+  timer.every(30, function()
+    ui.text("tick", "ran")
+  end)
+end
+"#;
+    write_tool(&legacy_dir, &legacy_manifest, legacy_script);
+
+    let new_dir = Scratch::new("new-tool");
+    let new_manifest = tool(
+        "example.new-tool",
+        "\"notify\", \"storage\", \"http\", \"secret\"",
+        "[http]\ndomains = [\"api.example.com\"]\n\n[[secret]]\nid = \"api_key\"\nlabel = \"API 密钥\"\nheader = \"Authorization\"\nprefix = \"Bearer \"\n",
+        &text_widgets(&["out", "stored"]),
+    );
+    let new_script = r#"
+function on_load()
+  local saved = storage.set("mode", "new")
+  ui.text("stored", saved and (storage.get("mode") or "") or "fail")
+  notify.send("新工具", "正常弹出")
+  http.request({
+    method = "GET",
+    url = "https://api.example.com/status",
+    secret = { id = "api_key" },
+  }, function(res)
+    ui.text("out", res.ok and res.body or (res.error or "err"))
+  end)
+end
+"#;
+    write_tool(&new_dir, &new_manifest, new_script);
+
+    let legacy_staged = crate::package::inspect_path(&legacy_dir).expect("旧包应能识别");
+    assert_eq!(
+        crate::package::permission_lines(&legacy_staged.manifest),
+        vec![
+            "发送通知".to_string(),
+            "读取你的待办（已停用）".to_string(),
+            "完成你的待办（已停用）".to_string(),
+            "保存这个工具自己的数据".to_string(),
+            "定时刷新".to_string(),
+        ]
+    );
+    let old_grant_json = r#"{"schemaVersion":1,"services":["notify","storage","timer","todo.complete","todo.read"],"domains":[],"post":false,"headers":[],"secrets":[],"logins":[]}"#;
+    let decoded = crate::package::decode_grant(old_grant_json.as_bytes()).expect("旧授权可解码");
+    assert!(decoded.allows(&legacy_staged.manifest));
+    assert_eq!(
+        crate::package::grant_lines(&decoded),
+        crate::package::permission_lines(&legacy_staged.manifest)
+    );
+
+    let new_staged = crate::package::inspect_path(&new_dir).expect("新包应能识别");
+    assert!(
+        crate::package::Grant::from_manifest(&new_staged.manifest).allows(&new_staged.manifest)
+    );
+
+    // 旧包在安静时段运行：待办调用返回并提示停用，不静默成功；存储、定时器和安静时段延后通知仍正常。
+    let mut legacy_opts = Options::default();
+    legacy_opts.quiet = true;
+    let legacy_session = open_at(&legacy_dir, legacy_opts).expect("旧工具应能打开");
+    legacy_session.on_load();
+    assert_eq!(caption(&legacy_session, "list_err"), "nil:待办接口已停用");
+    assert_eq!(
+        caption(&legacy_session, "complete_err"),
+        "nil:待办接口已停用"
+    );
+    assert_eq!(caption(&legacy_session, "stored"), "v");
+    assert_eq!(legacy_session.deferred().len(), 1);
+    assert!(legacy_session.popped().is_empty());
+    assert!(
+        legacy_session
+            .notices()
+            .iter()
+            .any(|notice| notice.text == crate::host::TODO_API_RETIRED)
+    );
+    assert_eq!(
+        legacy_session.snapshot().status,
+        crate::host::TODO_API_RETIRED
+    );
+    legacy_session.advance(30.0);
+    assert_eq!(caption(&legacy_session, "tick"), "ran");
+    legacy_session.set_quiet(false);
+    legacy_session.on_load();
+    assert_eq!(legacy_session.popped().len(), 1);
+
+    // 新旧包并存：新工具的存储、通知、HTTP 和密钥完全不受影响。
+    let secret_store = Rc::new(RefCell::new(MemorySecretStore::default()));
+    secret_store
+        .borrow_mut()
+        .put("example.new-tool", "api_key", "secret-val")
+        .unwrap();
+    let transport = recorded("ok-body");
+    let mut new_opts = Options::default();
+    new_opts.store = secret_store;
+    new_opts.transport = transport.clone();
+    let new_session = open_at(&new_dir, new_opts).expect("新工具应能打开");
+    new_session.on_load();
+    assert_eq!(caption(&new_session, "stored"), "new");
+    assert_eq!(caption(&new_session, "out"), "ok-body");
+    assert_eq!(new_session.popped().len(), 1);
+    assert_eq!(transport.log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn partial_todo_declaration_keeps_unauthorized_boundary() {
+    let dir = Scratch::new("partial-todo-auth");
+    write_tool(
+        &dir,
+        &tool(
+            "example.read-only-todo",
+            "\"todo.read\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        r#"
+function on_load()
+  local ok, err = todo.complete("x")
+  ui.text("out", ok == nil and (err or "no-err") or "bad")
+end
+"#,
+    );
+    let session = open_at(&dir, Options::default()).unwrap();
+    session.on_load();
+    assert_eq!(session.snapshot().status, "未授权");
+
+    let dir2 = Scratch::new("complete-only-todo");
+    write_tool(
+        &dir2,
+        &tool(
+            "example.complete-only-todo",
+            "\"todo.complete\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        r#"
+function on_load()
+  local items, err = todo.list()
+  ui.text("out", items == nil and (err or "no-err") or "bad")
+end
+"#,
+    );
+    let session2 = open_at(&dir2, Options::default()).unwrap();
+    session2.on_load();
+    assert_eq!(session2.snapshot().status, "未授权");
+}
