@@ -435,10 +435,10 @@ fn lines_for(
         lines.push("发送通知".to_string());
     }
     if services.contains("todo.read") {
-        lines.push("读取你的待办".to_string());
+        lines.push("读取你的待办（已停用）".to_string());
     }
     if services.contains("todo.complete") {
-        lines.push("完成你的待办".to_string());
+        lines.push("完成你的待办（已停用）".to_string());
     }
     if services.contains("storage") {
         lines.push("保存这个工具自己的数据".to_string());

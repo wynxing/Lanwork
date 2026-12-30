@@ -6,7 +6,7 @@
 //! 协程不放入。钩子按 Lua 线程安装，协程是另一条线程，超时钩子管不到。
 //! `require` 和多个 Lua 文件是否允许仍待定。
 //! `timer.after` 的最短秒数待定，这次任意正数都可以登记。
-//! 待办由调用方注入。完成一条时，若调用方提供了回调，就交给那个回调；否则只改注入的列表。
+//! `todo.read` / `todo.complete` 仅兼容旧清单声明；调用返回并提示「待办接口已停用」，不持有或改写待办。
 //! 这个模块不打开数据目录。`storage` 的落盘也由调用方的回调完成。
 //! `notify.send` 在 `Options.quiet` 为真时不弹出，只记入待补发。安静时段是否成立由调用方判断。
 //!
@@ -65,18 +65,8 @@ const SERVICE_NAMES: &[&str] = &[
     "timer", "notify", "storage", "todo", "http", "secret", "login",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TodoItem {
-    pub id: String,
-    pub list_id: String,
-    pub title: String,
-    pub completed: bool,
-    pub due: Option<String>,
-    pub current: bool,
-    pub trashed: bool,
-    /// 为真时 `todo.complete` 返回「待办保存冲突」，不改这条。
-    pub conflict: bool,
-}
+/// 历史待办接口停用提示。
+pub const TODO_API_RETIRED: &str = "待办接口已停用";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -121,11 +111,8 @@ pub struct Snapshot {
 
 /// 把整份存储写到调用方的文件。失败时这次 `set` 不改内存。
 pub type StoragePersist = Rc<dyn Fn(&BTreeMap<String, String>) -> Result<(), String>>;
-/// 完成一条待办。`Err` 的文字原样返回给脚本。
-pub type TodoComplete = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 pub struct Options {
-    pub todos: Vec<TodoItem>,
     pub quiet: bool,
     pub store: Rc<RefCell<dyn SecretStore>>,
     pub transport: Arc<dyn HttpTransport>,
@@ -135,9 +122,6 @@ pub struct Options {
     pub storage: BTreeMap<String, String>,
     /// 每次成功写入整份映射。失败时这次 `set` 不改内存，并记下「写盘失败」。
     pub persist_storage: Option<StoragePersist>,
-    /// 把完成交给待办存储。`Ok` 表示完成或已经完成。`Err` 的文字原样返回给脚本。
-    /// 找不到时调用方应返回「找不到待办」。没有这个回调时只改注入的列表。
-    pub complete_todo: Option<TodoComplete>,
     /// 插件登录文件用的家目录。空着则按 `USERPROFILE`，没有再用 `HOME`。
     /// 插件描述不读 `CODEX_HOME` 这一类目录变量。
     pub login_roots: Option<LoginRoots>,
@@ -150,14 +134,12 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            todos: Vec::new(),
             quiet: false,
             store: Rc::new(RefCell::new(crate::secret::MemorySecretStore::default())),
             transport: Arc::new(DenyTransport),
             http_budget: HTTP_BUDGET,
             storage: BTreeMap::new(),
             persist_storage: None,
-            complete_todo: None,
             login_roots: None,
             data_dir: None,
             wait_for_http: true,
@@ -228,20 +210,19 @@ struct Inner {
     notices: Vec<Notice>,
     popped: Vec<Notification>,
     deferred: Vec<Notification>,
-    todos: Vec<TodoItem>,
     quiet: bool,
     storage: BTreeMap<String, String>,
     timers: Vec<ServiceTimer>,
     next_timer: i64,
     unauthorized: bool,
-    todo_reads: u32,
+    todo_retired_in_call: bool,
+    todo_retired_noted: bool,
     store: Rc<RefCell<dyn SecretStore>>,
     transport: Arc<dyn HttpTransport>,
     http_sends: u32,
     inflight: Vec<Inflight>,
     http_notes: Vec<String>,
     persist_storage: Option<StoragePersist>,
-    complete_todo: Option<TodoComplete>,
     login_roots: Option<LoginRoots>,
     data_dir: Option<std::path::PathBuf>,
 }
@@ -333,20 +314,19 @@ impl Session {
             notices: Vec::new(),
             popped: Vec::new(),
             deferred: Vec::new(),
-            todos: options.todos,
             quiet: options.quiet,
             storage: options.storage,
             timers: Vec::new(),
             next_timer: 1,
             unauthorized: false,
-            todo_reads: 0,
+            todo_retired_in_call: false,
+            todo_retired_noted: false,
             store: options.store,
             transport: options.transport,
             http_sends: 0,
             inflight: Vec::new(),
             http_notes: Vec::new(),
             persist_storage: options.persist_storage,
-            complete_todo: options.complete_todo,
             login_roots: options.login_roots,
             data_dir: options.data_dir,
         }));
@@ -367,7 +347,15 @@ impl Session {
             let line = session.limit.timeout_line.load(Ordering::Relaxed);
             return Err(timeout_text(line));
         }
-        loaded.map_err(|err| format!("脚本错误：{}", display_error(&err)))?;
+        if let Err(err) = loaded {
+            if session.inner.borrow().todo_retired_in_call {
+                return Err(format!(
+                    "脚本错误：{TODO_API_RETIRED}（{}）",
+                    display_error(&err)
+                ));
+            }
+            return Err(format!("脚本错误：{}", display_error(&err)));
+        }
         if session.wait_for_http {
             session.drain_http();
         }
@@ -399,16 +387,6 @@ impl Session {
 
     pub fn click(&self, id: &str) {
         self.call("on_click", id.to_string());
-    }
-
-    pub fn todos_changed(&self) {
-        if self.inner.borrow().manifest.services.contains("todo.read") {
-            self.call("on_todos_changed", ());
-        }
-    }
-
-    pub fn set_todos(&self, todos: Vec<TodoItem>) {
-        self.inner.borrow_mut().todos = todos;
     }
 
     pub fn set_quiet(&self, quiet: bool) {
@@ -462,10 +440,6 @@ impl Session {
 
     pub fn deferred(&self) -> Vec<Notification> {
         self.inner.borrow().deferred.clone()
-    }
-
-    pub fn todo_reads(&self) -> u32 {
-        self.inner.borrow().todo_reads
     }
 
     pub fn http_sends(&self) -> u32 {
@@ -530,6 +504,7 @@ impl Session {
     }
 
     fn arm(&self) {
+        self.inner.borrow_mut().todo_retired_in_call = false;
         self.limit.aborted.store(false, Ordering::Relaxed);
         self.limit.timeout_line.store(-1, Ordering::Relaxed);
         let now = self.limit.start.elapsed().as_millis() as u64;
@@ -739,6 +714,7 @@ impl Session {
     }
 
     fn finish(&self, result: mlua::Result<()>) {
+        let todo_retired = std::mem::take(&mut self.inner.borrow_mut().todo_retired_in_call);
         if self.limit.aborted.load(Ordering::Relaxed) {
             let line = self.limit.timeout_line.load(Ordering::Relaxed);
             self.inner.borrow_mut().notices.push(Notice {
@@ -762,6 +738,15 @@ impl Session {
                     text: timeout_text(line),
                     line: (line >= 0).then_some(line as usize),
                 });
+            } else if todo_retired {
+                let mut inner = self.inner.borrow_mut();
+                let line = line_of(&err);
+                let text = script_text(line);
+                inner
+                    .notices
+                    .retain(|notice| !(notice.text == text && notice.line == line));
+                inner.notices.push(Notice { text, line });
+                inner.promote_todo_retired();
             } else {
                 let line = line_of(&err);
                 self.inner.borrow_mut().notices.push(Notice {
@@ -825,6 +810,30 @@ impl Inner {
     fn note(&mut self, text: &str) {
         self.notices.push(Notice {
             text: text.to_string(),
+            line: None,
+        });
+    }
+
+    fn note_todo_retired(&mut self) {
+        self.todo_retired_in_call = true;
+        if !self.todo_retired_noted {
+            self.promote_todo_retired();
+        }
+    }
+
+    fn promote_todo_retired(&mut self) {
+        self.todo_retired_noted = true;
+        if self
+            .notices
+            .last()
+            .is_some_and(|notice| notice.text == TODO_API_RETIRED && notice.line.is_none())
+        {
+            return;
+        }
+        self.notices
+            .retain(|notice| !(notice.text == TODO_API_RETIRED && notice.line.is_none()));
+        self.notices.push(Notice {
+            text: TODO_API_RETIRED.to_string(),
             line: None,
         });
     }
@@ -1486,29 +1495,9 @@ fn bind_todo(
         let read_inner = Rc::clone(&inner);
         todo.set(
             "list",
-            lua.create_function(move |lua, (): ()| {
-                let mut inner = read_inner.borrow_mut();
-                inner.todo_reads += 1;
-                let list = lua.create_table()?;
-                let mut index = 1;
-                for item in &inner.todos {
-                    if item.trashed {
-                        continue;
-                    }
-                    let row = lua.create_table()?;
-                    row.set("id", item.id.clone())?;
-                    row.set("listId", item.list_id.clone())?;
-                    row.set("title", item.title.clone())?;
-                    row.set("completed", item.completed)?;
-                    match &item.due {
-                        Some(due) => row.set("due", due.clone())?,
-                        None => row.set("due", Value::Nil)?,
-                    }
-                    row.set("current", item.current)?;
-                    list.set(index, row)?;
-                    index += 1;
-                }
-                Ok(list)
+            lua.create_function(move |_, _: mlua::MultiValue| {
+                read_inner.borrow_mut().note_todo_retired();
+                Ok((None::<Value>, Some(TODO_API_RETIRED.to_string())))
             })
             .map_err(|err| err.to_string())?,
         )
@@ -1518,40 +1507,9 @@ fn bind_todo(
         let complete_inner = Rc::clone(&inner);
         todo.set(
             "complete",
-            lua.create_function(move |_, id: String| {
-                let callback = complete_inner.borrow().complete_todo.clone();
-                if let Some(callback) = callback {
-                    return match callback(&id) {
-                        Ok(()) => {
-                            if let Some(item) = complete_inner
-                                .borrow_mut()
-                                .todos
-                                .iter_mut()
-                                .find(|item| item.id == id && !item.trashed)
-                            {
-                                item.completed = true;
-                            }
-                            Ok((Some(true), None::<String>))
-                        }
-                        Err(message) => Ok((None::<bool>, Some(message))),
-                    };
-                }
-                let mut inner = complete_inner.borrow_mut();
-                let Some(item) = inner
-                    .todos
-                    .iter_mut()
-                    .find(|item| item.id == id && !item.trashed)
-                else {
-                    return Ok((None::<bool>, Some("找不到待办".to_string())));
-                };
-                if item.conflict {
-                    return Ok((None::<bool>, Some("待办保存冲突".to_string())));
-                }
-                if item.completed {
-                    return Ok((Some(true), None::<String>));
-                }
-                item.completed = true;
-                Ok((Some(true), None::<String>))
+            lua.create_function(move |_, _: mlua::MultiValue| {
+                complete_inner.borrow_mut().note_todo_retired();
+                Ok((None::<bool>, Some(TODO_API_RETIRED.to_string())))
             })
             .map_err(|err| err.to_string())?,
         )
