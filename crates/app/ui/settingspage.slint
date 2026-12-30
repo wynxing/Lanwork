@@ -42,6 +42,7 @@ export struct SettingsBackup {
 export struct ImportLine {
     text: string,
     heading: bool,
+    warning: bool,
 }
 
 export global SettingsPageData {
@@ -89,6 +90,9 @@ export global SettingsPageData {
     in property <bool> import-confirming: false;
     in property <string> import-overview;
     in property <[ImportLine]> import-lines;
+    in property <string> import-status: "";
+    in property <string> import-result: "";
+    in property <bool> import-result-error: false;
     in property <bool> import-recovered: false;
     in property <[SettingsBackup]> backups;
     in property <string> legacy-export-action: "导出历史待办";
@@ -167,6 +171,9 @@ export global SettingsPageData {
     in-out property <SettingsLayoutBox> apps-refresh-btn;
     in-out property <SettingsLayoutBox> apps-refresh-status-box;
     in-out property <SettingsLayoutBox> data-scroll-box;
+    in-out property <SettingsLayoutBox> import-row;
+    in-out property <SettingsLayoutBox> import-tools-box;
+    in-out property <SettingsLayoutBox> import-result-box;
     in-out property <SettingsLayoutBox> legacy-export-row;
     in-out property <SettingsLayoutBox> legacy-export-btn;
     in-out property <SettingsLayoutBox> legacy-zip-row;
@@ -481,6 +488,20 @@ component DataPage inherits Rectangle {
         }
     }
 
+    property <bool> import-tools-on: SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0;
+    changed import-tools-on => {
+        if !import-tools-on {
+            SettingsPageData.import-tools-box = root.hidden-box();
+        }
+    }
+
+    property <bool> import-result-on: SettingsPageData.import-result != "";
+    changed import-result-on => {
+        if !import-result-on {
+            SettingsPageData.import-result-box = root.hidden-box();
+        }
+    }
+
     data-scroll := Flickable {
         width: parent.width;
         height: parent.height;
@@ -560,9 +581,14 @@ component DataPage inherits Rectangle {
             }
         }
 
-        Row {
+        import-row := Row {
             name: "导入";
             c: root.c;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-row = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
 
             // 确认时右侧是「取消」和「确认导入」。概览在标签和按钮之间，放不下就省略。
             HorizontalLayout {
@@ -572,6 +598,16 @@ component DataPage inherits Rectangle {
                 height: 30px;
                 spacing: 8px;
                 alignment: end;
+
+                if !SettingsPageData.import-confirming && SettingsPageData.import-status != "": Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: SettingsPageData.import-status;
+                    color: SettingsPageData.import-result-error ? root.c.critical : root.c.secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
 
                 if SettingsPageData.import-confirming: Text {
                     horizontal-stretch: 1;
@@ -607,24 +643,55 @@ component DataPage inherits Rectangle {
             }
         }
 
-        // 名称用正文色，权限句子和「不会恢复」用次要色，和这一页的字号相同。多了就在这块里滚动。
+        // 工具权限与历史待办/收纳预览。长内容自动换行，超出高度时在这块里滚动。
         if SettingsPageData.import-confirming && SettingsPageData.import-lines.length > 0: import-tools := Flickable {
-            property <length> row-h: 22px;
-
-            height: min(154px, SettingsPageData.import-lines.length * row-h);
+            height: min(176px, import-lines-col.preferred-height);
             content-width: self.width;
-            content-height: SettingsPageData.import-lines.length * row-h;
+            content-height: import-lines-col.preferred-height;
 
-            for line[index] in SettingsPageData.import-lines: Text {
-                y: index * import-tools.row-h;
-                x: line.heading ? 0px : 12px;
-                width: import-tools.width - (line.heading ? 0px : 12px);
-                height: import-tools.row-h;
-                text: line.text;
-                color: line.heading ? root.c.ink : root.c.secondary;
-                font-size: line.heading ? 14px : 13px;
-                vertical-alignment: center;
-                overflow: elide;
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + self.content-height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-tools-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            import-lines-col := VerticalLayout {
+                width: import-tools.width;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                spacing: 3px;
+
+                for line in SettingsPageData.import-lines: Rectangle {
+                    height: line-text.preferred-height;
+
+                    line-text := Text {
+                        x: line.heading ? 0px : 12px;
+                        width: parent.width - (line.heading ? 0px : 12px);
+                        text: line.text;
+                        color: line.warning ? root.c.critical : line.heading ? root.c.ink : root.c.secondary;
+                        font-size: line.heading ? 13px : 12px;
+                        font-weight: line.heading ? 600 : 400;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        if SettingsPageData.import-result != "": Rectangle {
+            height: import-result-text.preferred-height + 10px;
+
+            property <length> geom: self.absolute-position.x + self.absolute-position.y + self.width + self.height + SettingsPageData.layout-tick * 1px;
+            changed geom => {
+                SettingsPageData.import-result-box = root.layout-box(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+            }
+
+            import-result-text := Text {
+                x: 0px;
+                y: 4px;
+                width: parent.width;
+                text: SettingsPageData.import-result;
+                color: SettingsPageData.import-result-error ? root.c.critical : root.c.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
             }
         }
 

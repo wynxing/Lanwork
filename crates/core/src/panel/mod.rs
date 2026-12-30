@@ -12,6 +12,7 @@ mod float_stack;
 mod note_edit;
 mod note_page;
 mod note_select;
+mod safe_import;
 mod settings_page;
 mod shelf_dnd;
 mod shelf_page;
@@ -68,6 +69,12 @@ pub use tool_install::{
 };
 pub(crate) use tool_install::{canonical_storage, card_bytes};
 
+pub use safe_import::{
+    SafeImportConfirmOutcome, SafeImportError, SafeImportLine, SafeImportPreviewView,
+    SafeImportResultView, SafeImportState, SafeImportView, is_stale_preview_error,
+    rollback_display_path, safe_import_error_category, safe_import_preview_view,
+    safe_import_result_view, sanitize_backup_error_for_ui,
+};
 pub use settings_page::{
     HOT_CORNER_CHOICES, LEGACY_TODO_CHECKING, LEGACY_TODO_EMPTY, LEGACY_TODO_EMPTY_DETAIL,
     LEGACY_TODO_ZIP_IDLE, LegacyTodoSource, LegacyTodoStartFailure, LegacyTodoState,

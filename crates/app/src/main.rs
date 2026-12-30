@@ -23,6 +23,8 @@ mod notes_layout_tests;
 #[cfg(test)]
 mod quick_note_layout_tests;
 #[cfg(test)]
+mod safe_restore_layout_tests;
+#[cfg(test)]
 mod settings_layout_tests;
 #[cfg(test)]
 mod shelves_layout_tests;

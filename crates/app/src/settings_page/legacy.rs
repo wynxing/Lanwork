@@ -38,7 +38,7 @@ impl SettingsPage {
     pub(super) fn push_legacy(&self, ui: &Panel) {
         let data = ui.global::<SettingsPageData>();
         let busy = self.busy.get();
-        let confirming = self.pending_import.borrow().is_some();
+        let confirming = self.safe_import.borrow().is_confirming();
         let view = self.legacy.borrow().view();
         data.set_legacy_status(view.local_status.as_str().into());
         data.set_legacy_error(view.local_error);
@@ -122,7 +122,7 @@ impl SettingsPage {
 
     pub(super) fn export_legacy_todos(&mut self, ui: &Panel) {
         let allowed = !self.busy.get()
-            && self.pending_import.borrow().is_none()
+            && !self.safe_import.borrow().is_confirming()
             && self.legacy.borrow().can_export_local();
         if !allowed {
             return;
@@ -190,7 +190,7 @@ impl SettingsPage {
     }
 
     pub(super) fn extract_legacy_todos_from_zip(&mut self, ui: &Panel) {
-        if self.busy.get() || self.pending_import.borrow().is_some() {
+        if self.busy.get() || self.safe_import.borrow().is_confirming() {
             return;
         }
         self.cancel_recording(ui);
