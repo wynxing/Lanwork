@@ -215,6 +215,8 @@ struct Inner {
     timers: Vec<ServiceTimer>,
     next_timer: i64,
     unauthorized: bool,
+    todo_retired_in_call: bool,
+    todo_retired_noted: bool,
     store: Rc<RefCell<dyn SecretStore>>,
     transport: Arc<dyn HttpTransport>,
     http_sends: u32,
@@ -317,6 +319,8 @@ impl Session {
             timers: Vec::new(),
             next_timer: 1,
             unauthorized: false,
+            todo_retired_in_call: false,
+            todo_retired_noted: false,
             store: options.store,
             transport: options.transport,
             http_sends: 0,
@@ -343,7 +347,15 @@ impl Session {
             let line = session.limit.timeout_line.load(Ordering::Relaxed);
             return Err(timeout_text(line));
         }
-        loaded.map_err(|err| format!("脚本错误：{}", display_error(&err)))?;
+        if let Err(err) = loaded {
+            if session.inner.borrow().todo_retired_in_call {
+                return Err(format!(
+                    "脚本错误：{TODO_API_RETIRED}（{}）",
+                    display_error(&err)
+                ));
+            }
+            return Err(format!("脚本错误：{}", display_error(&err)));
+        }
         if session.wait_for_http {
             session.drain_http();
         }
@@ -492,6 +504,7 @@ impl Session {
     }
 
     fn arm(&self) {
+        self.inner.borrow_mut().todo_retired_in_call = false;
         self.limit.aborted.store(false, Ordering::Relaxed);
         self.limit.timeout_line.store(-1, Ordering::Relaxed);
         let now = self.limit.start.elapsed().as_millis() as u64;
@@ -701,6 +714,7 @@ impl Session {
     }
 
     fn finish(&self, result: mlua::Result<()>) {
+        let todo_retired = std::mem::take(&mut self.inner.borrow_mut().todo_retired_in_call);
         if self.limit.aborted.load(Ordering::Relaxed) {
             let line = self.limit.timeout_line.load(Ordering::Relaxed);
             self.inner.borrow_mut().notices.push(Notice {
@@ -724,6 +738,15 @@ impl Session {
                     text: timeout_text(line),
                     line: (line >= 0).then_some(line as usize),
                 });
+            } else if todo_retired {
+                let mut inner = self.inner.borrow_mut();
+                let line = line_of(&err);
+                let text = script_text(line);
+                inner
+                    .notices
+                    .retain(|notice| !(notice.text == text && notice.line == line));
+                inner.notices.push(Notice { text, line });
+                inner.promote_todo_retired();
             } else {
                 let line = line_of(&err);
                 self.inner.borrow_mut().notices.push(Notice {
@@ -787,6 +810,30 @@ impl Inner {
     fn note(&mut self, text: &str) {
         self.notices.push(Notice {
             text: text.to_string(),
+            line: None,
+        });
+    }
+
+    fn note_todo_retired(&mut self) {
+        self.todo_retired_in_call = true;
+        if !self.todo_retired_noted {
+            self.promote_todo_retired();
+        }
+    }
+
+    fn promote_todo_retired(&mut self) {
+        self.todo_retired_noted = true;
+        if self
+            .notices
+            .last()
+            .is_some_and(|notice| notice.text == TODO_API_RETIRED && notice.line.is_none())
+        {
+            return;
+        }
+        self.notices
+            .retain(|notice| !(notice.text == TODO_API_RETIRED && notice.line.is_none()));
+        self.notices.push(Notice {
+            text: TODO_API_RETIRED.to_string(),
             line: None,
         });
     }
@@ -1449,7 +1496,7 @@ fn bind_todo(
         todo.set(
             "list",
             lua.create_function(move |_, _: mlua::MultiValue| {
-                read_inner.borrow_mut().note(TODO_API_RETIRED);
+                read_inner.borrow_mut().note_todo_retired();
                 Ok((None::<Value>, Some(TODO_API_RETIRED.to_string())))
             })
             .map_err(|err| err.to_string())?,
@@ -1461,7 +1508,7 @@ fn bind_todo(
         todo.set(
             "complete",
             lua.create_function(move |_, _: mlua::MultiValue| {
-                complete_inner.borrow_mut().note(TODO_API_RETIRED);
+                complete_inner.borrow_mut().note_todo_retired();
                 Ok((None::<bool>, Some(TODO_API_RETIRED.to_string())))
             })
             .map_err(|err| err.to_string())?,

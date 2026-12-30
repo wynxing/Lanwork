@@ -2552,3 +2552,178 @@ end
     session2.on_load();
     assert_eq!(session2.snapshot().status, "未授权");
 }
+
+#[test]
+fn legacy_scripts_without_nil_guard_keep_retired_status_visible() {
+    let len_dir = Scratch::new("legacy-len-no-guard");
+    write_tool(
+        &len_dir,
+        &tool(
+            "example.legacy-len",
+            "\"todo.read\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        "function on_load() local n = #todo.list() ui.text(\"out\", tostring(n)) end\n",
+    );
+    let len_session = open_at(&len_dir, Options::default()).unwrap();
+    len_session.on_load();
+    assert_eq!(len_session.snapshot().status, crate::host::TODO_API_RETIRED);
+    assert!(
+        len_session
+            .notices()
+            .iter()
+            .any(|notice| notice.text.contains("脚本错误"))
+    );
+    assert_eq!(
+        len_session
+            .notices()
+            .iter()
+            .filter(|notice| notice.text == crate::host::TODO_API_RETIRED)
+            .count(),
+        1
+    );
+
+    let ipairs_dir = Scratch::new("legacy-ipairs-no-guard");
+    write_tool(
+        &ipairs_dir,
+        &tool(
+            "example.legacy-ipairs",
+            "\"todo.read\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        "function on_load() for _, it in ipairs(todo.list()) do ui.text(\"out\", it.title) end end\n",
+    );
+    let ipairs_session = open_at(&ipairs_dir, Options::default()).unwrap();
+    ipairs_session.on_load();
+    assert_eq!(
+        ipairs_session.snapshot().status,
+        crate::host::TODO_API_RETIRED
+    );
+    assert!(
+        ipairs_session
+            .notices()
+            .iter()
+            .any(|notice| notice.text.contains("脚本错误"))
+    );
+    assert_eq!(
+        ipairs_session
+            .notices()
+            .iter()
+            .filter(|notice| notice.text == crate::host::TODO_API_RETIRED)
+            .count(),
+        1
+    );
+    assert_eq!(caption(&ipairs_session, "out"), "");
+
+    // 顶层直接触发时，错误文本同时保留「脚本错误」和「待办接口已停用」。
+    let top_dir = Scratch::new("legacy-top-level");
+    write_tool(
+        &top_dir,
+        &tool(
+            "example.legacy-top",
+            "\"todo.read\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        "local n = #todo.list()\n",
+    );
+    let top_err = open_at(&top_dir, Options::default())
+        .err()
+        .expect("顶层 #nil 应报错");
+    assert!(top_err.contains("脚本错误"), "{top_err}");
+    assert!(top_err.contains(crate::host::TODO_API_RETIRED), "{top_err}");
+}
+
+#[test]
+fn repeated_retired_calls_and_timers_stay_bounded_without_masking_other_errors() {
+    let dir = Scratch::new("legacy-loop-timer");
+    write_tool(
+        &dir,
+        &tool(
+            "example.legacy-loop",
+            "\"todo.read\", \"todo.complete\", \"timer\", \"storage\"",
+            "",
+            &text_widgets(&["out"]),
+        ),
+        r#"
+function on_load()
+  for j = 1, 2000 do
+    local items, err = todo.list()
+    assert(items == nil and err == "待办接口已停用")
+  end
+  for j = 1, 50 do
+    local ok, err = todo.complete("t-" .. j)
+    assert(ok == nil and err == "待办接口已停用")
+  end
+  storage.set("ok", "yes")
+  ui.text("out", storage.get("ok") or "")
+  timer.every(30, function()
+    local n = #todo.list()
+    ui.text("out", tostring(n))
+  end)
+end
+
+function on_click(id)
+  if id == "real_err" then
+    error("independent")
+  elseif id == "unauth" then
+    todo.extra()
+  elseif id == "timeout" then
+    while true do end
+  elseif id == "poll_clean" then
+    local items, err = todo.list()
+    assert(items == nil and err == "待办接口已停用")
+  end
+end
+"#,
+    );
+    let session = open_at(&dir, Options::default()).unwrap();
+    session.on_load();
+    assert_eq!(caption(&session, "out"), "yes");
+    assert_eq!(session.notices().len(), 1);
+    assert_eq!(session.snapshot().status, crate::host::TODO_API_RETIRED);
+
+    // 定时反复触发 #todo.list()：通知数保持有界且状态仍是「待办接口已停用」。
+    for _ in 0..20 {
+        session.advance(30.0);
+    }
+    assert_eq!(session.snapshot().status, crate::host::TODO_API_RETIRED);
+    assert_eq!(session.notices().len(), 2);
+    assert_eq!(
+        session
+            .notices()
+            .iter()
+            .filter(|notice| notice.text == crate::host::TODO_API_RETIRED)
+            .count(),
+        1
+    );
+
+    // 后续独立回调的真实错误不能被停用状态掩盖。
+    session.click("real_err");
+    assert!(
+        session.snapshot().status.starts_with("脚本错误"),
+        "{}",
+        session.snapshot().status
+    );
+
+    // 干净处理 nil 返回的后续待办调用不应把刚出现的独立错误顶掉。
+    session.click("poll_clean");
+    assert!(
+        session.snapshot().status.starts_with("脚本错误"),
+        "{}",
+        session.snapshot().status
+    );
+
+    // 未授权与超时仍正常上报。
+    session.click("unauth");
+    assert_eq!(session.snapshot().status, "未授权");
+
+    session.click("timeout");
+    assert!(
+        session.snapshot().status.starts_with("脚本超时"),
+        "{}",
+        session.snapshot().status
+    );
+}
