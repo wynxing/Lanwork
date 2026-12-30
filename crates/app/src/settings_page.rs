@@ -54,8 +54,10 @@ pub(crate) struct SettingsServices {
 }
 
 mod catalog;
+mod legacy;
 pub(crate) struct SettingsPage {
     editor: catalog::Editor,
+    legacy: RefCell<legacy::LegacyState>,
     commands: ConfigCommands,
     hotkeys: HotkeyControl,
     store: Store,
@@ -95,6 +97,8 @@ enum Hold {
     Export,
     Read,
     Import,
+    LegacyExport,
+    LegacyExtract,
 }
 
 impl SettingsPage {
@@ -164,8 +168,10 @@ impl SettingsPage {
             apps,
         } = services;
         catalog::wire(ui);
+        legacy::wire(ui);
         let page = Self {
             editor: catalog::Editor::default(),
+            legacy: RefCell::new(legacy::LegacyState::default()),
             commands: config,
             hotkeys,
             store,
@@ -202,9 +208,11 @@ impl SettingsPage {
     pub(crate) fn entered(&mut self, ui: &Panel) {
         self.cancel_recording(ui);
         self.push(ui);
-        if ui.global::<SettingsPageData>().get_section() == 4
-            && ui.global::<SettingsPageData>().get_editor() == 0
-        {
+        let section = ui.global::<SettingsPageData>().get_section();
+        if section == 2 {
+            self.ensure_legacy_inspected(ui);
+        }
+        if section == 4 && ui.global::<SettingsPageData>().get_editor() == 0 {
             self.list_programs(ui);
         }
         self.start_session_refresh();
@@ -544,6 +552,7 @@ impl SettingsPage {
                 self.store
                     .log_info(&format!("数据目录已切换：{}", dir.display()));
                 ui.set_error(self.hotkey_error().unwrap_or_default().into());
+                self.invalidate_legacy_state(ui);
             }
             Err(err) => {
                 let message = err.to_string();
@@ -577,6 +586,7 @@ impl SettingsPage {
         data.set_import_lines(ModelRc::new(VecModel::from(lines)));
         data.set_import_action(if confirming { "确认导入" } else { "导入" }.into());
         data.set_import_enabled(true);
+        self.push_legacy(ui);
     }
 
     fn hold(&self, ui: &Panel, kind: Hold) {
@@ -586,12 +596,16 @@ impl SettingsPage {
         data.set_backup_enabled(false);
         data.set_export_enabled(false);
         data.set_import_enabled(false);
+        data.set_legacy_export_enabled(false);
+        data.set_legacy_zip_enabled(false);
         match kind {
             Hold::Migrate(text) => data.set_data_dir_action(text.into()),
             Hold::Backup => data.set_backup_action("正在备份".into()),
             Hold::Export => data.set_export_action("正在导出".into()),
             Hold::Read => data.set_import_action("正在读取".into()),
             Hold::Import => data.set_import_action("正在导入".into()),
+            Hold::LegacyExport => data.set_legacy_export_action("正在导出".into()),
+            Hold::LegacyExtract => data.set_legacy_zip_action("正在提取".into()),
         }
     }
 
@@ -820,6 +834,7 @@ impl SettingsPage {
         self.settle_import_windows(true);
         self.clear_import();
         self.store.log_info("设置页：导入完成");
+        self.invalidate_legacy_state(ui);
         let applied = self.apply_imported_runtime();
         let result = match (applied, catalog_error) {
             (Ok(()), Some(message)) => {
@@ -1068,6 +1083,9 @@ impl SettingsPage {
 
     /// 离开「常规」时放弃正在录入的热键。分类本身不写入配置。
     fn choose_section(&mut self, ui: &Panel, index: i32) {
+        if index == 2 {
+            self.ensure_legacy_inspected(ui);
+        }
         if index == 4 {
             self.list_programs(ui);
         }

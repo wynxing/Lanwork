@@ -15,6 +15,8 @@ mod apps_layout_tests;
 #[cfg(test)]
 mod float_layout_tests;
 #[cfg(test)]
+mod legacy_todo_layout_tests;
+#[cfg(test)]
 mod menu_layout_tests;
 #[cfg(test)]
 mod notes_layout_tests;

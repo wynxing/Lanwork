@@ -449,7 +449,7 @@ fn format_utc_minute(at_ms: i64) -> String {
 }
 
 /// Howard Hinnant 的公历算法。`days` 是 Unix 纪元起的天数。
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;

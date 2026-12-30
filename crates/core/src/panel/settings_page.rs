@@ -228,6 +228,219 @@ pub fn startup_error_text(reason: &str) -> String {
     format!("开机启动项未更新：{reason}")
 }
 
+/// 历史待办只读导出 UI 提示常量（#211）。
+pub const LEGACY_TODO_EMPTY: &str = "没有可导出的历史待办";
+pub const LEGACY_TODO_EMPTY_DETAIL: &str =
+    "当前数据目录没有历史待办记录；仍可从旧备份 ZIP 直接提取另存。";
+pub const LEGACY_TODO_CHECKING: &str = "检查中…";
+
+/// 历史待办导出的数据来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyTodoSource {
+    Local,
+    Package,
+}
+
+/// 「设置 → 数据」历史待办区域的展示状态（不包含文件路径、正文或密钥）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyTodoStatus {
+    pub short: String,
+    pub detail: String,
+    pub is_error: bool,
+    pub can_export: bool,
+}
+
+/// 默认导出文件名：`lanwork-legacy-todos-YYYYMMDD.json`（按 UTC 日期）。
+#[must_use]
+pub fn legacy_todo_filename(now_ms: i64) -> String {
+    let days = now_ms.div_euclid(1000).div_euclid(86_400);
+    let (year, month, day) = crate::backup::civil_from_days(days);
+    format!("lanwork-legacy-todos-{year:04}{month:02}{day:02}.json")
+}
+
+/// 本地目录是否存在任何历史待办相关文件或记录（包括空清单、孤立关联、队列计数或异常/隔离文件）。
+#[must_use]
+pub fn legacy_todo_has_local_data(summary: &crate::backup::LegacyTodoExportSummary) -> bool {
+    summary.lists > 0
+        || summary.items > 0
+        || summary.shelf_links > 0
+        || summary.pending_purge_queue_count > 0
+        || summary.quarantined_files > 0
+        || summary.unreadable_files > 0
+}
+
+fn legacy_todo_counts(summary: &crate::backup::LegacyTodoExportSummary) -> String {
+    // summary.shelf_links 是含待办关联的收纳分组数，不是单条引用数。
+    format!(
+        "清单 {}，待办 {}（已完成 {}，回收站 {}），关联收纳 {} 组",
+        summary.lists,
+        summary.items,
+        summary.completed_items,
+        summary.trashed_items,
+        summary.shelf_links
+    )
+}
+
+/// 根据只读检查结果生成界面状态文案与按钮可用态。
+#[must_use]
+pub fn legacy_todo_inspect_status(
+    summary: &crate::backup::LegacyTodoExportSummary,
+) -> LegacyTodoStatus {
+    if summary.unreadable_files > 0 {
+        let mut detail = format!(
+            "发现 {} 个无法读取的历史待办相关文件，严格导出会拒绝写出以避免遗漏；原始内容未被修改。",
+            summary.unreadable_files
+        );
+        if summary.quarantined_files > 0 {
+            detail.push_str(&format!(
+                "另发现 {} 个历史隔离文件（未读取内容）。",
+                summary.quarantined_files
+            ));
+        }
+        return LegacyTodoStatus {
+            short: format!("发现异常文件（{}）", summary.unreadable_files),
+            detail,
+            is_error: true,
+            can_export: true,
+        };
+    }
+    if !legacy_todo_has_local_data(summary) {
+        return LegacyTodoStatus {
+            short: LEGACY_TODO_EMPTY.to_owned(),
+            detail: LEGACY_TODO_EMPTY_DETAIL.to_owned(),
+            is_error: false,
+            can_export: false,
+        };
+    }
+    let mut detail = legacy_todo_counts(summary);
+    if summary.pending_purge_queue_count > 0 {
+        detail.push_str(&format!(
+            "；含内部清除队列计数 {}",
+            summary.pending_purge_queue_count
+        ));
+    }
+    if summary.quarantined_files > 0 {
+        detail.push_str(&format!(
+            "；另发现 {} 个历史隔离文件（未读取内容，导出将标记为不完整）。",
+            summary.quarantined_files
+        ));
+        return LegacyTodoStatus {
+            short: format!("含隔离文件（{}）", summary.quarantined_files),
+            detail,
+            is_error: true,
+            can_export: true,
+        };
+    }
+    if summary.warnings > 0 {
+        detail.push_str(&format!("；含 {} 项提示（原样保留）。", summary.warnings));
+        return LegacyTodoStatus {
+            short: format!(
+                "清单 {}，待办 {}（{} 项提示）",
+                summary.lists, summary.items, summary.warnings
+            ),
+            detail,
+            is_error: false,
+            can_export: true,
+        };
+    }
+    LegacyTodoStatus {
+        short: format!("清单 {}，待办 {}", summary.lists, summary.items),
+        detail,
+        is_error: false,
+        can_export: true,
+    }
+}
+
+/// 导出或从备份 ZIP 提取成功后的状态文案；含隔离文件时显式标明不完整。
+#[must_use]
+pub fn legacy_todo_export_status(
+    source: LegacyTodoSource,
+    summary: &crate::backup::LegacyTodoExportSummary,
+) -> LegacyTodoStatus {
+    let (prefix, verb) = match source {
+        LegacyTodoSource::Local => ("已导出", "导出"),
+        LegacyTodoSource::Package => ("已从备份提取", "提取"),
+    };
+    let counts = legacy_todo_counts(summary);
+    let can_export = match source {
+        LegacyTodoSource::Local => legacy_todo_has_local_data(summary),
+        LegacyTodoSource::Package => false,
+    };
+    if !summary.complete || summary.quarantined_files > 0 || summary.unreadable_files > 0 {
+        let mut detail = format!("{prefix}（不完整）：{counts}");
+        if summary.quarantined_files > 0 {
+            detail.push_str(&format!(
+                "；发现 {} 个未读取的历史隔离文件，请另行核查。",
+                summary.quarantined_files
+            ));
+        }
+        if summary.unreadable_files > 0 {
+            detail.push_str(&format!(
+                "；发现 {} 个无法读取的文件。",
+                summary.unreadable_files
+            ));
+        }
+        return LegacyTodoStatus {
+            short: format!("{verb}未完整"),
+            detail,
+            is_error: true,
+            can_export,
+        };
+    }
+    if !legacy_todo_has_local_data(summary) {
+        let note = match source {
+            LegacyTodoSource::Local => "当前数据目录没有历史待办记录。",
+            LegacyTodoSource::Package => "所选备份中没有历史待办记录，原数据未受影响。",
+        };
+        return LegacyTodoStatus {
+            short: format!("{prefix} 0 条"),
+            detail: format!("{prefix}：{counts}。{note}"),
+            is_error: false,
+            can_export,
+        };
+    }
+    let mut detail = format!("{prefix}：{counts}");
+    if summary.pending_purge_queue_count > 0 {
+        detail.push_str(&format!(
+            "；含内部清除队列计数 {}",
+            summary.pending_purge_queue_count
+        ));
+    }
+    if summary.warnings > 0 {
+        detail.push_str(&format!(
+            "；含 {} 项提示（异常字段与重复记录均已原样保留，未改动原件）。",
+            summary.warnings
+        ));
+        return LegacyTodoStatus {
+            short: format!("{prefix} {} 条（含提示）", summary.items),
+            detail,
+            is_error: false,
+            can_export,
+        };
+    }
+    LegacyTodoStatus {
+        short: format!("{prefix} {} 条", summary.items),
+        detail,
+        is_error: false,
+        can_export,
+    }
+}
+
+/// 导出或提取失败时的状态文案（不伪装为成功，不修改原始数据）。
+#[must_use]
+pub fn legacy_todo_error_status(source: LegacyTodoSource, message: &str) -> LegacyTodoStatus {
+    let short = match source {
+        LegacyTodoSource::Local => "导出失败",
+        LegacyTodoSource::Package => "提取失败",
+    };
+    LegacyTodoStatus {
+        short: short.to_owned(),
+        detail: message.to_owned(),
+        is_error: true,
+        can_export: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -509,5 +722,98 @@ mod tests {
                 HotCorner::TopRight,
             ]
         );
+    }
+
+    fn empty_legacy_summary() -> crate::backup::LegacyTodoExportSummary {
+        crate::backup::LegacyTodoExportSummary {
+            lists: 0,
+            items: 0,
+            active_items: 0,
+            completed_items: 0,
+            trashed_items: 0,
+            shelves_scanned: 0,
+            shelf_links: 0,
+            mixed_shelves: 0,
+            orphaned_shelf_todo_links: 0,
+            pending_purge_queue_count: 0,
+            quarantined_files: 0,
+            unreadable_files: 0,
+            warnings: 0,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn legacy_todo_filename_uses_utc_date() {
+        assert_eq!(
+            legacy_todo_filename(0),
+            "lanwork-legacy-todos-19700101.json"
+        );
+        assert_eq!(
+            legacy_todo_filename(1_767_012_000_000),
+            "lanwork-legacy-todos-20251229.json"
+        );
+    }
+
+    #[test]
+    fn legacy_todo_status_handles_empty_rich_quarantined_and_unreadable() {
+        let empty = legacy_todo_inspect_status(&empty_legacy_summary());
+        assert_eq!(empty.short, LEGACY_TODO_EMPTY);
+        assert!(!empty.can_export);
+        assert!(!empty.is_error);
+
+        let pkg_empty =
+            legacy_todo_export_status(LegacyTodoSource::Package, &empty_legacy_summary());
+        assert_eq!(pkg_empty.short, "已从备份提取 0 条");
+        assert!(!pkg_empty.is_error);
+
+        let mut list_only = empty_legacy_summary();
+        list_only.lists = 1;
+        assert!(legacy_todo_inspect_status(&list_only).can_export);
+
+        let mut rich = empty_legacy_summary();
+        rich.lists = 3;
+        rich.items = 12;
+        rich.active_items = 7;
+        rich.completed_items = 2;
+        rich.trashed_items = 3;
+        // 样本中 2 个收纳组关联了共 3 条待办引用，shelf_links 计数为组数 2。
+        rich.shelf_links = 2;
+        rich.pending_purge_queue_count = 1;
+        let ok = legacy_todo_export_status(LegacyTodoSource::Local, &rich);
+        assert!(!ok.is_error);
+        assert_eq!(ok.short, "已导出 12 条");
+        assert!(
+            ok.detail
+                .contains("清单 3，待办 12（已完成 2，回收站 3），关联收纳 2 组")
+        );
+        assert!(!ok.detail.contains("收纳关联 2"));
+        assert!(ok.detail.contains("内部清除队列计数 1"));
+
+        let mut quarantined = rich.clone();
+        quarantined.quarantined_files = 2;
+        quarantined.complete = false;
+        let q_inspect = legacy_todo_inspect_status(&quarantined);
+        assert!(q_inspect.is_error);
+        assert!(q_inspect.can_export);
+        assert!(q_inspect.detail.contains("2 个历史隔离文件"));
+        let q_export = legacy_todo_export_status(LegacyTodoSource::Local, &quarantined);
+        assert!(q_export.is_error);
+        assert_eq!(q_export.short, "导出未完整");
+        assert!(q_export.detail.contains("不完整"));
+
+        let mut unreadable = empty_legacy_summary();
+        unreadable.unreadable_files = 1;
+        unreadable.quarantined_files = 1;
+        unreadable.complete = false;
+        let u_inspect = legacy_todo_inspect_status(&unreadable);
+        assert!(u_inspect.is_error);
+        assert!(u_inspect.can_export);
+        assert!(u_inspect.short.contains("异常文件"));
+
+        let err = legacy_todo_error_status(LegacyTodoSource::Local, "目标文件已存在");
+        assert!(err.is_error);
+        assert_eq!(err.short, "导出失败");
+        assert_eq!(err.detail, "目标文件已存在");
     }
 }
