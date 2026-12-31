@@ -62,7 +62,7 @@ Slint 负责版式。待办规则、便签保存、收纳、搜索索引不写�
 启动顺序：先取得单实例，再解析数据目录并打开存储，然后完成存储启动、加载配置、按本地日期调用 `BackupCommands::backup_on_launch`、选择渲染器、注册热键、按配置写开机启动项，最后创建隐藏的搜索条、应用墙、面板宿主和托盘，再按 `hotCorner` 启动热角轮询，安排检查更新，并初始化扩展通知。安装版在平台线程用 `REGCLS_SUSPENDED` 注册通知激活，界面循环起来之后再 `CoResumeClassObjects`。存储启动时外壳先注册 `BackupCommands` 的导入恢复钩子，不注册待办加载和修复，搜索不读取历史待办快照。存储启动之后打开 `NoteCommands`、`AppIndex::open_from_process`（随后用 `load_user_catalog` 读 `user-apps.json` 交给 `set_user_catalog`）和 `FileCommands`，组成 `Dispatch` 并 `build`。这几步任一失败只写日志，进程继续，搜索条和应用墙不安装，按热键不出现。同一时刻打开 `ShelfCommands` ，保留历史关联字段供导出；打不开时只写日志，收纳页显示错误。旧 `config.json` 里的 `githubRefreshIntervalMs`、`staleDays`、`sourceSync`、`autoCompleteOnClose`、`pomodoroWorkMinutes`、`pomodoroBreakMinutes`、`pomodoroLongBreakMinutes` 读取时忽略，不报错，也不隔离文件；写回时不再写这些字段。
 
 - **单实例。** 命名互斥量 `Local\Lanwork.SingleInstance.Mutex`，加上信号量 `Local\Lanwork.SingleInstance.Activate`（初值 0）。第一个进程拥有互斥量并等待信号量。后来的进程发现互斥量已存在，就对信号量加一，然后退出，退出码 0。信号量的计数会留到第一个进程来取，所以通知发生在等待之前也不会丢。第一个进程收到通知后不打开窗口。产品规格没有写这时要显示什么。
-- **应用图标。** 源文件是 `crates/app/assets/lanwork.svg`，按给出的字节原样放进仓库，不改花瓣，也不改颜色。同目录的 `lanwork-256.png` 是这张图的 256×256 渲染，同样原样提交。16、20、24、32、40、48、64 的 PNG，托盘底图 `lanwork-32.rgba`，以及含这八个尺寸的 `lanwork.ico`，由 `tools/render_app_icon.py` 从这张 256px 图做整数面积平均得到。脚本只用 Python 标准库，不重新解释 SVG。产物提交在仓库里。构建不运行这个脚本，也不需要 SVG 工具。Windows 目标上，`crates/app/build.rs` 用 `winresource` 把 `lanwork.ico` 编成资源 ID 1，链进 `lanwork.exe`，资源管理器和任务栏用它。同一份资源写入版本信息：字符串 `FileVersion` 和 `ProductVersion` 取 Cargo 包版本，当前是 `0.5.9`。数值 `FILEVERSION` 和 `PRODUCTVERSION` 是 Windows 要求的四段整数 `0.5.9.0`，对应这个 `0.5.9`，不是另一个版本。`ProductName` 和 `FileDescription` 写 `Lanwork`。非 Windows 目标不嵌入。搜索条、应用墙、面板、便签悬浮窗、收纳悬浮窗和工具悬浮窗的 Slint `Window` `icon` 用 `lanwork-256.png`。技术验证的「背景」和「渲染器」仍没有通过记录。
+- **应用图标。** 源文件是 `crates/app/assets/lanwork.svg`，按给出的字节原样放进仓库，不改花瓣，也不改颜色。同目录的 `lanwork-256.png` 是这张图的 256×256 渲染，同样原样提交。16、20、24、32、40、48、64 的 PNG，托盘底图 `lanwork-32.rgba`，以及含这八个尺寸的 `lanwork.ico`，由 `tools/render_app_icon.py` 从这张 256px 图做整数面积平均得到。脚本只用 Python 标准库，不重新解释 SVG。产物提交在仓库里。构建不运行这个脚本，也不需要 SVG 工具。Windows 目标上，`crates/app/build.rs` 用 `winresource` 把 `lanwork.ico` 编成资源 ID 1，链进 `lanwork.exe`，资源管理器和任务栏用它。同一份资源写入版本信息：字符串 `FileVersion` 和 `ProductVersion` 取 Cargo 包版本，当前是 `0.6.0`。数值 `FILEVERSION` 和 `PRODUCTVERSION` 是 Windows 要求的四段整数 `0.6.0.0`，对应这个 `0.6.0`，不是另一个版本。`ProductName` 和 `FileDescription` 写 `Lanwork`。非 Windows 目标不嵌入。搜索条、应用墙、面板、便签悬浮窗、收纳悬浮窗和工具悬浮窗的 Slint `Window` `icon` 用 `lanwork-256.png`。技术验证的「背景」和「渲染器」仍没有通过记录。
 - **托盘。** 菜单顺序是「打开面板」「设置」「新建便签」「退出」。提示文字只有「Lanwork」。图标是 32×32 的应用图标。仅在有更新时标记右上角提示点，不读取逾期数量。左键和右键都由 Slint 打开同一份菜单，没有另加左键动作。
 - **打开面板、设置、新建便签。** 「打开面板」显示面板，标签保持收起前的选择。「设置」显示面板并切到设置标签，见「设置页」。「新建便签」创建一篇空便签，显示面板并切到便签页，选中它；没有便签服务时只显示错误。当前编辑区有没写盘的修改且保存失败时，先停在原来的便签上，等用户重试或放弃。
 - **退出。** 先保存面板便签页和所有悬浮窗里没写盘的修改，并记下仍打开的悬浮窗的位置和大小。搜索条和面板收到 `WM_CLOSE`（含 Alt+F4）只收起当前窗口，不结束进程：搜索条走 `Bar::hide`，未提交的 `/note` 仍留在输入框，开着的应用墙一并收起；面板走 `Controller::hide`。不带 `/F` 的 `taskkill` 给每个顶层窗口投递 `WM_CLOSE`。事件循环的隐藏目标窗口和热键窗口接住 `WM_CLOSE`，以及 `WM_QUERYENDSESSION` / `WM_ENDSESSION`（`wParam` 非 0），走托盘「退出」同一条路径。这两处的 `WM_QUERYENDSESSION` 投递退出后立即返回。关掉单个悬浮窗只关那一个窗口，不退出。`taskkill` 投来的悬浮窗 `WM_CLOSE` 推迟到下一轮；退出已经开始时不再把窗口记成已关，免得盖掉下次重开。`quit_decision(unsaved)` 在仍有没写盘的修改时返回 `QuitDecision::Stay`：不结束进程，显示出相关窗口，窗口上有「重试」和「放弃修改」；重试成功、放弃或选定冲突版本之后再继续退出：这些动作发生在窗口自己的回调里，面板和悬浮窗的表还被借用着，所以 `continue_quit` 只登记，下一轮事件循环才再次尝试（`lanwork_core::shell::resume_quit_later`）。面板或便签悬浮窗的表借不出来时记借用冲突，不算没写盘：`QuitTrack` 约每 100ms 再试，不结束进程，也不丢正文。每次请求和结果写 INFO，带来源（隐藏窗口的 `WM_CLOSE`、托盘、会话结束、热键窗口、更新）、未保存数、借用冲突数和决定；留下或稍后重试时写明原因。连续约 2 秒仍退不出再写 WARN，并用系统通知和面板错误条显示「还有便签没保存好，暂时无法退出」及原因。真正保存失败仍是 `Stay`，相关窗口照旧出现错误、「重试」和「放弃修改」。`WM_QUERYENDSESSION` 仍是投递退出后立即返回。全部写盘后，如果已经有核对过的安装包，先启动安装助手；助手起不来就不退出，设置页显示「安装失败」。否则隐藏托盘、退出事件循环。事件循环退出后，设置页若还在录入热键，先走录入的唯一出口（见「设置页」），然后卸下热键并释放互斥量。安装助手见「更新」。
@@ -216,11 +216,11 @@ Slint 负责版式。待办规则、便签保存、收纳、搜索索引不写�
 
 扩展通知使用操作系统自带的 WinRT `ToastNotificationManager`，由 `windows` crate 调用。不使用 Windows App SDK 的 `AppNotificationManager`：后者要求随包或在机器上部署 Windows App Runtime，解包后的程序还要先调用引导程序。这份运行时不进入本项目。`ToastNotificationManager` 在 Windows 11 上由系统提供。微软目前把该 API 标为维护状态，并推荐 `AppNotificationManager`；若下面的验证失败，先改本节，再决定是否更换 API。
 
-技术验证程序原在 `spikes/toast`（安装版检查通过、便携版点击失败，整体未通过；代码已归档）。这一项仍未通过。便携版点击不定位，不在这里修。主程序还没有 Windows 上的验收记录。托盘徽标不能代替通知通过。
+技术验证程序原在 `spikes/toast`（安装版检查通过、便携版点击失败，整体未通过；代码已归档）。这一项仍未通过。便携版点击不定位，不在这里修。主程序的扩展通知另见 [Windows 11 实测](measurements/2026-12-31-windows-notifications.md)。
 
 应用不安装待办提醒调度器，不处理唤醒或时钟变化来补发待办提醒。旧版时间字段及提醒记录保留。扩展通知由 `tool_runtime::flush_notes` 处理，沿用 `quietHours`。安静时段内的通知暂存于工具会话内，结束后合并显示一次。工具关闭或进程退出时不持久化这份队列。通知 XML 不带待办定位参数。
 
-注册只写当前用户（HKCU），不写 HKLM，也不要求管理员权限。进程调用 `SetCurrentProcessExplicitAppUserModelID`，AUMID 是 `Lanwork`。点击后，`INotificationActivationCallback::Activate` 带回 `launch`。空白则不打开。`launch` 是待办 id 时打开面板并选中该条；是 `inbox` 时打开收件箱且不选中。该条已经不在时，面板显示「找不到待办」。注册或 `Show` 失败时不崩溃，只更新托盘逾期徽标。
+注册只写当前用户（HKCU），不写 HKLM，也不要求管理员权限。进程调用 `SetCurrentProcessExplicitAppUserModelID`，AUMID 是 `Lanwork`。安装版的 `INotificationActivationCallback::Activate` 收到空参数、旧待办 ID 或 `inbox` 都只返回成功，不打开面板。程序不再显示逾期徽标。
 
 安装版同时做三件事：
 
@@ -232,7 +232,7 @@ Slint 负责版式。待办规则、便签保存、收纳、搜索索引不写�
 
 便携版在启动时写 `HKCU\Software\Classes\AppUserModelId\Lanwork` 的 `DisplayName`。不创建快捷方式，不写 `CustomActivator`，不写 CLSID，不注册类对象。便携版通知只显示提醒，点击不定位。2026-10-09 的记录里，便携版通知能显示；运行中点击没有定位，日志没有 `COM Activate`；退出后点击没有拉起进程。这次没有改那条路径。
 
-卸载要删掉上述快捷方式和 HKCU 键，以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的值名 `Lanwork`，由安装程序实现。不删除数据目录。便携版运行不删安装版留下的键。AUMID 是 `Lanwork`，激活 CLSID 是 `{E8E9EF84-55BA-4A0C-B4DC-9F9F4A28068D}`，显示名是 `Lanwork`。快捷方式是当前用户开始菜单程序目录里的 `Lanwork.lnk`。`LocalServer32` 的值是带引号的 `lanwork.exe` 路径，规则与开机启动的 `quoted_executable` 相同。通知这一项仍未通过，主程序也没有 Windows 验收。验证程序自己的注销只清理它写过的 spike 标识，不清理产品用的标识。
+卸载要删掉上述快捷方式和 HKCU 键，以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的值名 `Lanwork`，由安装程序实现。不删除数据目录。便携版运行不删安装版留下的键。AUMID 是 `Lanwork`，激活 CLSID 是 `{E8E9EF84-55BA-4A0C-B4DC-9F9F4A28068D}`，显示名是 `Lanwork`。快捷方式是当前用户开始菜单程序目录里的 `Lanwork.lnk`。`LocalServer32` 的值是带引号的 `lanwork.exe` 路径，规则与开机启动的 `quoted_executable` 相同。旧版的通知技术验证仍未通过。验证程序自己的注销只清理它写过的 spike 标识，不清理产品用的标识。
 
 ## 数据
 
@@ -571,7 +571,7 @@ Windows Search 沿用上面的 ADO 语句，`TOP 50`。连接字符串能从 `IS
 
 网络失败时不安装。日志里写失败种类（网络、过大、写入临时文件失败、http 状态码和简要原因）。原因从响应正文抽出，去掉标记和网址，也不写请求地址。正文空着时按状态码写「拒绝访问」「没有这个文件」「请求过多」或「服务器错误」。
 
-不使用 minisign。签名私钥不进仓库，发布脚本也没有可以签名的密钥。同一条发布工作流在安装包生成之后写入 `latest.json` 的 SHA-256。程序只从上面的地址下载并核对。这不是从旧安装目录做完的一次升级。没有那次记录，更新未验收。
+不使用 minisign。签名私钥不进仓库，发布脚本也没有可以签名的密钥。同一条发布工作流在安装包生成之后写入 `latest.json` 的 SHA-256。程序只从上面的地址下载并核对。[旧安装目录覆盖升级](measurements/2026-12-31-windows-notifications.md)已单独验证。应用内联网更新未验收。
 
 便携版不在运行中替换自身。安装程序不安装 WebView2，也不安装 Windows App Runtime。安装版的开始菜单快捷方式和通知激活器按「通知」注册。最低系统版本等产品规格写明之前不判断 Windows build。便携版启动时写 `DisplayName`，不注册点击。安装版的进程侧激活在 `lanwork.exe`，见「通知」。通知这一项仍未通过。
 
@@ -581,7 +581,7 @@ Windows Search 沿用上面的 ADO 语句，`TOP 50`。连接字符串能从 `IS
 
 不选 NSIS。它也能在 `windows-latest` 上编出单个 exe，按用户安装也能做，但 `CreateShortcut` 写不了 `VT_CLSID`。不选 WiX。它在 `windows-latest` 上能编，默认产物是 msi；要 exe 还要 Burn。`MsiShortcutProperty` 把快捷方式属性写成字符串，写不成「通知」里用 `InitPropVariantFromCLSID` 验证过的 `VT_CLSID`。
 
-脚本在 `packaging/lanwork.iss`。产物文件名是 `Lanwork-Setup-<版本>.exe`，当前是 `Lanwork-Setup-0.5.9.exe`。`PrivilegesRequired=lowest`，不请求管理员，不写 HKLM，不安装 WebView2，不安装 Windows App Runtime。默认目录是 `%LOCALAPPDATA%\Programs\Lanwork`。这是实现选择，产品规格没有写安装目录。用户可以改目录。目录里有 `"` 时安装停止。Inno Setup 6.7.3 拒绝 `MinVersion=0`，编译器要求至少 `6.1`。脚本写 `MinVersion=6.1`，这是编译器下限，不是产品最低版本。产品最低 build 仍待定，安装程序不判断 Windows 11 的 build。
+脚本在 `packaging/lanwork.iss`。产物文件名是 `Lanwork-Setup-<版本>.exe`，当前是 `Lanwork-Setup-0.6.0.exe`。`PrivilegesRequired=lowest`，不请求管理员，不写 HKLM，不安装 WebView2，不安装 Windows App Runtime。默认目录是 `%LOCALAPPDATA%\Programs\Lanwork`。这是实现选择，产品规格没有写安装目录。用户可以改目录。目录里有 `"` 时安装停止。Inno Setup 6.7.3 拒绝 `MinVersion=0`，编译器要求至少 `6.1`。脚本写 `MinVersion=6.1`，这是编译器下限，不是产品最低版本。产品最低 build 仍待定，安装程序不判断 Windows 11 的 build。
 
 开始菜单快捷方式在当前用户的程序目录，文件名 `Lanwork.lnk`。Inno 的 `[Icons]` 写不了属性存储。安装结束时从临时目录运行 `lanwork-shortcut.exe`（`tools/shortcut`），写入 `System.AppUserModel.ID` 和 `System.AppUserModel.ToastActivatorCLSID`，然后删掉这个小程序，不留在安装目录。标识见「通知」。`DisplayName`、`CustomActivator` 和带引号的 `LocalServer32` 由安装脚本写入 HKCU。
 
@@ -591,9 +591,9 @@ Windows Search 沿用上面的 ADO 语句，`TOP 50`。连接字符串能从 `IS
 
 程序目录里的文件：`lanwork.exe`、`PROGRAM_DIRECTORY_FILES` 的四个文件、`Unicode-LICENSE.txt`（`third_party/unihan/LICENSE.txt`）、`THIRD_PARTY_NOTICES.txt`。图标用 `crates/app/assets/lanwork.ico`。向导用 tag `is-6_7_3` 里非官方的简体中文消息 `Files/Languages/Unofficial/ChineseSimplified.isl`，副本是 `packaging/ChineseSimplified.isl`（20905 字节，LF）。编译器安装程序不拷贝 Unofficial 目录，所以脚本不写 `compiler:Languages\...`。翻译版权是 Copyright (c) 2019 - 2020 kirakira，MIT 许可正文在 `packaging/ChineseSimplified-LICENSE.txt`，上游是 <https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation>。Inno Setup 本体的版权是 Copyright (C) 1997-2026 Jordan Russell，部分版权 Copyright (C) 2000-2026 Martijn Laan。许可要求的条件原文在 `packaging/Inno-Setup-License.txt`（同一 tag 的 `license.txt`），条件不改。这两份许可写入安装目录和便携版里的 `THIRD_PARTY_NOTICES.txt`。欢迎页关掉。这些文字是安装器的实现选择，不是产品规格里的界面文案。「背景」和「渲染器」仍没有通过记录。
 
-便携版是 zip，文件名 `Lanwork-<版本>-portable-x64.zip`，当前是 `Lanwork-0.5.9-portable-x64.zip`。内容与安装目录相同，不含安装程序，不含 `lanwork-shortcut.exe`，也不含 `unins000.exe`。程序用这个文件区分安装版和便携版，见「更新」。便携版启动时写 `DisplayName`，不注册点击激活。见「通知」。
+便携版是 zip，文件名 `Lanwork-<版本>-portable-x64.zip`，当前是 `Lanwork-0.6.0-portable-x64.zip`。内容与安装目录相同，不含安装程序，不含 `lanwork-shortcut.exe`，也不含 `unins000.exe`。程序用这个文件区分安装版和便携版，见「更新」。便携版启动时写 `DisplayName`，不注册点击激活。见「通知」。
 
-版本只有 Cargo workspace 的 `0.5.9`。安装包的 `AppVersion`、`VersionInfoProductVersion` 和 exe 资源里的 `FileVersion`、`ProductVersion` 字符串都是这个值。安装包文件版本资源的四段整数是 `0.5.9.0`。
+版本只有 Cargo workspace 的 `0.6.0`。安装包的 `AppVersion`、`VersionInfoProductVersion` 和 exe 资源里的 `FileVersion`、`ProductVersion` 字符串都是这个值。安装包文件版本资源的四段整数是 `0.6.0.0`。
 
 打包脚本在编完 release 之后、以及静默安装之后，各读一次 `lanwork.exe` 的 PE 可选头。`Subsystem` 必须是 2。这是 `IMAGE_SUBSYSTEM_WINDOWS_GUI`。快捷方式工具 `lanwork-shortcut.exe` 仍是控制台程序，不留在安装目录，不查它的子系统。
 
